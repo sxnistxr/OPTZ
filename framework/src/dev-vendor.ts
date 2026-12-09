@@ -3,7 +3,7 @@
 // shares the page's React instance, so Fast Refresh can swap its code while keeping its state.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { BunPlugin } from "bun";
 
 export const VENDOR_URL = "/assets/dev-vendor/vendor.js";
@@ -80,7 +80,7 @@ export function vendorShims(root: string): BunPlugin {
  *  `export default function X` with hooks. Rewriting it as `function X` + `export default X`
  *  gives the same module, transformed correctly. Dev builds of project files only. */
 export function refreshFix(root: string): BunPlugin {
-  const app = join(root, "app") + "/";
+  const app = join(root, "app") + sep;
   return {
     name: "optz-refresh-fix",
     setup(build) {

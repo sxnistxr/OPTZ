@@ -308,4 +308,29 @@ try {
   assert.equal(await search.locator("input").getAttribute("aria-activedescendant"), "docs-hit-0");
   await search.close();
   console.log("ok docs search reports failures, retries and restores keyboard selection");
+
+  // An empty-SSR hydrate="visible" island inside display:contents observes its parent and hydrates.
+  const visible = await browser.newPage();
+  await visible.route(origin + "/**", route => route.fulfill({
+    contentType: "text/html",
+    body: `<!doctype html><html lang="en"><head><title>visible</title><style>optz-island{display:contents}</style></head><body><div id="__optz"><main id="main"><div style="min-height:40px"><optz-island data-id="empty" data-props="{}" data-hydrate="visible"></optz-island></div></main></div><script id="__optz_boot" type="application/json">{}</script></body></html>`,
+  }));
+  await visible.goto(origin + "/visible");
+  await visible.addScriptTag({ content: await bundle(`
+    import { startIslands } from './framework/src/islands';
+    startIslands({
+      empty: {
+        hydrate: "visible",
+        load: async () => ({
+          default: (el) => {
+            el.innerHTML = '<button type="button">Copy</button>';
+            return { unmount() { el.innerHTML = ""; } };
+          },
+        }),
+      },
+    }, { navigation: false, prefetch: false });
+  `) });
+  await visible.getByRole("button", { name: "Copy" }).waitFor({ timeout: 3000 });
+  await visible.close();
+  console.log('ok empty-SSR hydrate="visible" islands hydrate when their parent enters view');
 } finally { await browser.close(); }
