@@ -123,7 +123,7 @@ switch (cmd) {
   case "nginx": {
     const { nginxConfig } = await import("./nginx");
     const certDir = flagValue(args, "tls");
-    const positional = args.filter((a, i) => !a.startsWith("--") && !["--tls", "--server-name", "--upstream-ca", "--workers"].includes(args[i - 1] ?? ""));
+    const positional = args.filter((a, i) => !a.startsWith("--") && !["--tls", "--server-name", "--upstream-ca", "--workers", "--platform"].includes(args[i - 1] ?? ""));
     const rawWorkers = flagValue(args, "workers");
     const hasMiddleware = ["ts", "tsx", "js"].some((e) => existsSync(join(root, `app/middleware.${e}`)));
     process.stdout.write(
@@ -135,6 +135,8 @@ switch (cmd) {
         upstreamCaFile: flagValue(args, "upstream-ca"),
         // "auto" means every core, as for `optz start --workers auto`.
         workers: rawWorkers ? (await import("./workers")).resolveWorkerCount(rawWorkers) : undefined,
+        // The server's platform (linux, darwin, win32), not this machine's. Default linux.
+        platform: flagValue(args, "platform"),
       }),
     );
     break;
@@ -217,7 +219,9 @@ switch (cmd) {
                       --native-static [all|auto|false]  Bun static route dispatch mode
   optz export         static site in dist/static (no server features)
   optz check          generate route types and type-check (tsc)
-  optz nginx [dir] [--tls certdir] [--upstream-ca file] [--workers N]   print an nginx config (dir: deployed dist/ path)
+  optz nginx [dir] [--tls certdir] [--upstream-ca file] [--workers N|auto] [--platform linux|darwin|win32]
+                      print an nginx config (dir: deployed dist/ path; --platform: the server's OS,
+                      default linux, where workers share one port)
   optz create <dir>   start a new app
   optz mcp            MCP server (stdio) with this project's tools, for coding agents
   optz agents         write AGENTS.md, agent skills and MCP configs for Claude Code,

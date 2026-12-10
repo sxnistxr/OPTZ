@@ -24,6 +24,19 @@ export interface NginxOptions {
   upstreamCaFile?: string;
   /** Explicit number of sequential upstream ports. Linux workers share one port by default. */
   workers?: number;
+  /** The platform the optz server runs on (a `process.platform` value), not the one generating
+   *  the config. Default "linux": its workers share one port (SO_REUSEPORT), so nginx needs one
+   *  upstream. Elsewhere `optz start` puts worker i on port+i, so nginx lists every one of them. */
+  platform?: string;
+}
+
+/** Upstream ports nginx needs for `server.workers` on the target platform. */
+function upstreamCount(workers: number | "auto" | undefined, platform: string): number {
+  if (platform === "linux") return 1;
+  if (workers !== "auto") return typeof workers === "number" ? workers : 1;
+  // "auto" is one worker per core of the server; only this machine's cores are known here.
+  if (platform === process.platform) return availableParallelism();
+  throw new RangeError(`optz: server.workers is "auto" and the server runs on ${platform}; pass --workers N with its core count`);
 }
 
 /** The site's name: opts.serverName, else site.url's host, else "_" (any). */
@@ -178,10 +191,7 @@ ${site}}`
     server_name ${host};
 
 ${site}}`;
-  // Without --workers, assume the server runs on this platform: Linux workers share one port
-  // (SO_REUSEPORT); elsewhere they listen on port..port+N-1, "auto" meaning one per core.
-  const configured = config.server.workers === "auto" ? availableParallelism() : config.server.workers;
-  const rawWorkers = opts.workers ?? (process.platform !== "linux" && typeof configured === "number" ? configured : 1);
+  const rawWorkers = opts.workers ?? upstreamCount(config.server.workers, opts.platform ?? "linux");
   const workerCount = Number.isFinite(rawWorkers) && rawWorkers >= 1 ? Math.floor(rawWorkers) : 1;
   if (!Number.isInteger(port) || port < 1 || port + workerCount - 1 > 65535) throw new RangeError("optz: invalid nginx upstream ports");
   const appServers = Array.from({ length: workerCount }, (_, i) => `    server 127.0.0.1:${port + i};`).join("\n");
