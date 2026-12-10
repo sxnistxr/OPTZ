@@ -387,6 +387,13 @@ export interface Config {
      *  Surrogate-Key headers ("optz-path:<path>" and their tags); purge the CDN on deploy, and on
      *  revalidation with `revalidation.purge`. Default 0 (off). */
     cdnMaxAge?: number;
+    /** Number of worker processes for `optz start` (or `"auto"` for all CPU cores; overridden by
+     *  `OPTZ_WORKERS` or `--workers`). On Linux, workers share the port via `SO_REUSEPORT`. Default 1. */
+    workers?: number | "auto";
+    /** Use Bun's router for eligible static assets, pages and prerendered APIs.
+     *  `"auto"` (default) uses it for uncompressed assets and simple static routes.
+     *  `"all"` also includes compressed and regenerating routes. `false` uses OPTZ dispatch. */
+    nativeStatic?: "auto" | "all" | false;
   };
 }
 
@@ -433,6 +440,6 @@ export function resolveConfig(c: Config = {}): ResolvedConfig {
     client: { mode: "islands", navigation: true, prefetch: true, runtime: "react", speculation: true, ...c.client },
     features: { middleware: true, dynamic: true, api: true, cache: true, dynamicCompression: true, etag: true, requestLog: false, streaming: true, actions: true, images: true, mcp: true, ...c.features },
     cache: { maxEntries: 500, maxBytes: 32 << 20, ...c.cache },
-    server: { idleTimeout: 30, maxRequestBodySize: 1 << 20, cdnMaxAge: 0, trustProxy: false, ...c.server },
+    server: { idleTimeout: 30, maxRequestBodySize: 1 << 20, cdnMaxAge: 0, trustProxy: false, workers: 1, nativeStatic: "auto", ...c.server },
   };
 }

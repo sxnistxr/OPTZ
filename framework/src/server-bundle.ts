@@ -72,6 +72,7 @@ export async function buildServerBundle({ root, config, manifest, target }: Serv
 
   // ---- static files ----
   const staticDir = join(root, "dist/static");
+  const staticUrl = (file: string) => "/" + relative(staticDir, file).replaceAll("\\", "/");
   const files = walk(staticDir).filter((f) => !f.endsWith(".gz") && !f.endsWith(".br"));
   let staticSrc: string;
   if (target === "bun") {
@@ -82,7 +83,7 @@ export async function buildServerBundle({ root, config, manifest, target }: Serv
       lines.push(`import f${i} from ${imp(f)} with { type: "file" };`);
       const br = existsSync(`${f}.br`) ? (lines.push(`import b${i} from ${imp(f + ".br")} with { type: "file" };`), `b${i}`) : "null";
       const gz = existsSync(`${f}.gz`) ? (lines.push(`import g${i} from ${imp(f + ".gz")} with { type: "file" };`), `g${i}`) : "null";
-      entries.push(`  [${imp("/" + relative(staticDir, f))}, f${i}, ${br}, ${gz}],`);
+      entries.push(`  [${imp(staticUrl(f))}, f${i}, ${br}, ${gz}],`);
     });
     staticSrc = `${lines.join("\n")}
 const list: [string, string, string | null, string | null][] = [
@@ -92,8 +93,8 @@ const read = async (p: string | null) => (p ? new Uint8Array(await Bun.file(p).a
 export async function staticFiles() {
   const map = new Map();
   for (const [url, f, br, gz] of list) {
-    const body = (await read(f))!;
-    map.set(url, { body, br: await read(br), gz: await read(gz), type: typeOf(url), etag: '"' + Bun.hash(body).toString(36) + '"', cache: cacheFor(url) });
+    const [body, brotli, gzip] = await Promise.all([read(f), read(br), read(gz)]);
+    map.set(url, { body: body!, br: brotli, gz: gzip, type: typeOf(url), etag: '"' + Bun.hash(body!).toString(36) + '"', cache: cacheFor(url) });
   }
   return map;
 }
@@ -102,7 +103,7 @@ import { typeOf, cacheFor } from ${imp(join(fw, "static.ts"))};
   } else {
     // Base64 in the bundle: workers have no file system.
     const entries = files.map((f) => {
-      const url = "/" + relative(staticDir, f);
+      const url = staticUrl(f);
       const b64 = (p: string) => (existsSync(p) ? imp(readFileSync(p).toString("base64")) : "null");
       // Workers compress responses themselves (a pre-compressed body would be encoded twice).
       return `  [${imp(url)}, ${b64(f)}],`;
@@ -112,7 +113,7 @@ const list: [string, string][] = [
 ${entries.join("\n")}
 ];
 const dec = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-const types = ${codeLiteral(Object.fromEntries(files.map((f) => ["/" + relative(staticDir, f), [typeOf(f), cacheFor("/" + relative(staticDir, f))]])))};
+const types = ${codeLiteral(Object.fromEntries(files.map((f) => [staticUrl(f), [typeOf(f), cacheFor(staticUrl(f))]])))};
 export async function staticFiles() {
   const map = new Map();
   for (const [url, b] of list) {
@@ -151,29 +152,43 @@ const middleware = async () => {
     target === "bun"
       ? `${common}
 import { brotliCompressSync, constants as zc } from "node:zlib";
+import { linkWorkerRevalidation, nativeStaticMode, resolveWorkerCount, startWorkers } from ${imp(join(fw, "workers.ts"))};
 process.env.NODE_ENV ??= "production";
-const files = await staticFiles();
-const app = await createApp({
-  manifest: manifest as never,
-  config,
-  files,
-  middleware: (await middleware()) as never,
-  platform: {
-    load,
-    hash: (b) => Bun.hash(b).toString(36),
-    gzip: (b) => Bun.gzipSync(b as Uint8Array<ArrayBuffer>, { level: 6 }),
-    brotli: (b) => brotliCompressSync(b, { params: { [zc.BROTLI_PARAM_QUALITY]: 5 } }),
-    images: async (req, url, f) => (await import(${imp(join(fw, "image.ts"))})).handleImage(req, url, { root: process.cwd(), config, files: f }),
-  },
-});
-const server = Bun.serve({
-  port: Number(process.env.PORT ?? config.port ?? 3001),
-  hostname: process.env.HOST ?? config.hostname ?? "127.0.0.1",
-  idleTimeout: config.server.idleTimeout,
-  maxRequestBodySize: config.server.maxRequestBodySize,
-  fetch: app.fetch,
-});
-console.log("optz: serving on http://" + server.hostname + ":" + server.port + " (single binary, " + files.size + " files embedded)");
+const count = resolveWorkerCount(process.env.OPTZ_WORKERS ?? config.server.workers);
+const port = Number(process.env.PORT ?? config.port ?? 3001);
+const host = process.env.HOST ?? config.hostname ?? "127.0.0.1";
+config.server.nativeStatic = nativeStaticMode(process.env.OPTZ_NATIVE_STATIC) ?? config.server.nativeStatic;
+if (count > 1 && !process.env.OPTZ_WORKER_ID) {
+  startWorkers({ command: [process.execPath], count, port, host, nativeStatic: config.server.nativeStatic });
+} else {
+  const files = await staticFiles();
+  const app = await createApp({
+    manifest: manifest as never,
+    config,
+    files,
+    middleware: (await middleware()) as never,
+    platform: {
+      load,
+      hash: (b) => Bun.hash(b).toString(36),
+      gzip: (b) => Bun.gzipSync(b as Uint8Array<ArrayBuffer>, { level: 6 }),
+      brotli: (b) => brotliCompressSync(b, { params: { [zc.BROTLI_PARAM_QUALITY]: 5 } }),
+      images: async (req, url, f) => (await import(${imp(join(fw, "image.ts"))})).handleImage(req, url, { root: process.cwd(), config, files: f }),
+    },
+  });
+  const server = Bun.serve({
+    port,
+    hostname: host,
+    idleTimeout: config.server.idleTimeout,
+    maxRequestBodySize: config.server.maxRequestBodySize,
+    reusePort: process.env.OPTZ_REUSE_PORT === "1",
+    routes: app.nativeRoutes,
+    fetch: (req: Request) => app.fetchSync(req),
+  });
+  linkWorkerRevalidation(app);
+  const nativeCount = Object.keys(app.nativeRoutes ?? {}).length;
+  const nativeTag = nativeCount ? ", " + nativeCount + " native routes" : "";
+  console.log("optz: serving on http://" + server.hostname + ":" + server.port + " (single binary, " + files.size + " files embedded" + nativeTag + ")");
+}
 `
       : `import { createWorker } from ${imp(join(fw, "edge.ts"))};
 import { resolveConfig } from ${imp(join(fw, "types.ts"))};
@@ -195,7 +210,8 @@ ${loaders}
 
   // Server bundles get the real "use server" modules (stubs are for browsers).
   const plugins: BunPlugin[] = [islandBuildPlugin(root)];
-  const out = target === "bun" ? join(root, "dist/server") : join(root, "dist/edge/worker.js");
+  const executable = process.platform === "win32" ? "server.exe" : "server";
+  const out = target === "bun" ? join(root, "dist", executable) : join(root, "dist/edge/worker.js");
   const result = await Bun.build({
     entrypoints: [entryFile],
     target: target === "bun" ? "bun" : "browser",

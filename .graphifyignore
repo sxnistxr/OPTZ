@@ -4,4 +4,6 @@ portfolio/engine/vendor/
 bench/nextjs-portfolio/
 **/dist/
 **/.optz/
+.optz/
 submissions/
+.vercel/

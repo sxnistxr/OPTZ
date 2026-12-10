@@ -9,23 +9,32 @@ import { outDirFor, parseManifest, type Manifest } from "./manifest";
 import { registerIslandLoader } from "./plugin";
 import { cacheFor, typeOf, type StaticEntry } from "./static";
 import type { Middleware, ResolvedConfig } from "./types";
+import { linkWorkerRevalidation, resolveWorkerCount, startWorkers } from "./workers";
+
+export { resolveWorkerCount };
 
 export function loadStatic(dir: string): Map<string, StaticEntry> {
   const map = new Map<string, StaticEntry>();
   const walk = (d: string) => {
-    for (const e of readdirSync(d)) {
-      const f = join(d, e);
-      if (statSync(f).isDirectory()) {
+    const dirents = readdirSync(d, { withFileTypes: true });
+    const names = new Set<string>();
+    for (let i = 0; i < dirents.length; i++) {
+      if (!dirents[i].isDirectory()) names.add(dirents[i].name);
+    }
+    for (let i = 0; i < dirents.length; i++) {
+      const e = dirents[i];
+      const f = join(d, e.name);
+      if (e.isDirectory() || (e.isSymbolicLink() && statSync(f).isDirectory())) {
         walk(f);
         continue;
       }
-      if (f.endsWith(".gz") || f.endsWith(".br")) continue;
+      if (e.name.endsWith(".gz") || e.name.endsWith(".br")) continue;
       const url = "/" + relative(dir, f).split("\\").join("/");
       const body = readFileSnapshot(f).body;
       map.set(url, {
         body,
-        br: existsSync(`${f}.br`) ? readFileSync(`${f}.br`) : undefined,
-        gz: existsSync(`${f}.gz`) ? readFileSync(`${f}.gz`) : undefined,
+        br: names.has(`${e.name}.br`) ? readFileSync(`${f}.br`) : undefined,
+        gz: names.has(`${e.name}.gz`) ? readFileSync(`${f}.gz`) : undefined,
         type: typeOf(f),
         etag: `"${Bun.hash(body).toString(36)}"`,
         cache: cacheFor(url),
@@ -63,15 +72,23 @@ export interface ServeOptions {
   dev?: boolean;
   port?: number;
   hostname?: string;
+  reusePort?: boolean;
 }
 
-export async function serve({ root, config, dev, port, hostname }: ServeOptions) {
+export async function serve({ root, config, dev, port, hostname, reusePort }: ServeOptions) {
   const out = outDirFor(root, dev);
   const manifest: Manifest = parseManifest(readFileSync(join(out, "manifest.json"), "utf8"));
   if (manifest.mode === "islands") registerIslandLoader(root);
   const files = loadStatic(join(out, "static"));
   const app = await createApp({ manifest, config, files, platform: bunPlatform(root, config), middleware: await loadMiddleware(root, config), dev });
   const dv = dev ? await import("./dev") : null;
+  const fetch = dv
+    ? (req: Request) => {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith("/_optz/dev/")) return dv.devRequest(req, path, app.cache, manifest);
+        return app.fetchSync(req);
+      }
+    : (req: Request) => app.fetchSync(req);
 
   const server = Bun.serve({
     port: port ?? Number(process.env.PORT ?? config.port ?? 3001),
@@ -79,15 +96,44 @@ export async function serve({ root, config, dev, port, hostname }: ServeOptions)
     development: dev ?? false,
     idleTimeout: config.server.idleTimeout,
     maxRequestBodySize: config.server.maxRequestBodySize,
-    fetch(req) {
-      if (dv) {
-        const p = req.url.slice(req.url.indexOf("/", 8));
-        if (p.startsWith("/_optz/dev/")) return dv.devRequest(req, p, app.cache, manifest);
-      }
-      return app.fetch(req);
-    },
+    reusePort,
+    routes: app.nativeRoutes,
+    fetch,
   });
-  const feats = Object.entries(config.features).filter(([, v]) => v).map(([k]) => k).join(", ");
-  console.log(`optz: ${dev ? "dev server" : "serving"} on http://${server.hostname}:${server.port} (${files.size} files in memory, ${manifest.routes.length} routes, ${manifest.mode}; features: ${feats})`);
-  return { server, cache: app.cache };
+  if (!dev) linkWorkerRevalidation(app);
+
+  const feats = Object.entries(config.features).filter(([, value]) => value).map(([key]) => key).join(", ");
+  const nativeCount = Object.keys(app.nativeRoutes ?? {}).length;
+  const nativeTag = nativeCount ? `, ${nativeCount} native routes` : "";
+  const workerTag = process.env.OPTZ_WORKER_ID ? ` [worker ${process.env.OPTZ_WORKER_ID}]` : "";
+  console.log(`optz: ${dev ? "dev server" : "serving"}${workerTag} on http://${server.hostname}:${server.port} (${files.size} files in memory${nativeTag}, ${manifest.routes.length} routes, ${manifest.mode}; features: ${feats})`);
+  return { server, cache: app.cache, app };
+}
+
+export interface ServeClusterOptions {
+  root: string;
+  config: ResolvedConfig;
+  workers?: number | "auto";
+  port?: number;
+  hostname?: string;
+}
+
+export async function serveCluster({ root, config, workers, port, hostname }: ServeClusterOptions) {
+  const count = resolveWorkerCount(workers ?? config.server.workers);
+  if (count <= 1) {
+    const single = await serve({ root, config, port, hostname });
+    return {
+      workers: 1,
+      ports: [single.server.port],
+      stop: () => single.server.stop(true),
+    };
+  }
+  return startWorkers({
+    command: [process.execPath, join(import.meta.dir, "cli.ts"), "__start-worker"],
+    cwd: root,
+    count,
+    port: port ?? Number(process.env.PORT ?? config.port ?? 3001),
+    host: hostname ?? process.env.HOST ?? config.hostname ?? "127.0.0.1",
+    nativeStatic: config.server.nativeStatic,
+  });
 }

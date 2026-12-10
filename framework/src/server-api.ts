@@ -9,7 +9,7 @@ export { NotFound, notFound, redirect } from "./index";
 export function headers(): Headers {
   const s = store("headers");
   const h = s.request.headers;
-  const note = (name: string) => s.reads.add(name.toLowerCase());
+  const note = (name: string) => (s.reads ??= new Set()).add(name.toLowerCase());
   return new Proxy(h, {
     get(t, k) {
       if (k === "get" || k === "has") return (name: string) => (note(name), t[k](name));
@@ -79,7 +79,7 @@ export function parseCookies(header: string | null): Map<string, string> {
  *  Actions; a page render can only read). HttpOnly and SameSite=Lax unless you say otherwise. */
 export function cookies() {
   const s = store("cookies");
-  s.reads.add("cookie");
+  (s.reads ??= new Set()).add("cookie");
   const jar = parseCookies(s.request.headers.get("cookie"));
   const secure = s.url.protocol === "https:" || s.request.headers.get("x-forwarded-proto") === "https";
   return {
@@ -88,11 +88,11 @@ export function cookies() {
     getAll: () => [...jar].map(([name, value]) => ({ name, value })),
     set(name: string, value: string, o: CookieOptions = {}) {
       jar.set(name, value);
-      s.setCookies.push(serializeCookie(name, value, { secure, ...o }));
+      (s.setCookies ??= []).push(serializeCookie(name, value, { secure, ...o }));
     },
     delete(name: string, o: Pick<CookieOptions, "path" | "domain"> = {}) {
       jar.delete(name);
-      s.setCookies.push(serializeCookie(name, "", { ...o, maxAge: 0 }));
+      (s.setCookies ??= []).push(serializeCookie(name, "", { ...o, maxAge: 0 }));
     },
   };
 }
@@ -107,11 +107,11 @@ export function draftMode() {
     enable() {
       const draftToken = s.services?.draftToken;
       if (!draftToken) throw new Error("optz: draft mode isn't available here");
-      s.setCookies.push(draftToken().then(t => serializeCookie(DRAFT_COOKIE, t.value, { secure: s.url.protocol === "https:", maxAge: t.maxAge })));
+      (s.setCookies ??= []).push(draftToken().then((t) => serializeCookie(DRAFT_COOKIE, t.value, { secure: s.url.protocol === "https:", maxAge: t.maxAge })));
       s.draft = true;
     },
     disable() {
-      s.setCookies.push(serializeCookie(DRAFT_COOKIE, "", { maxAge: 0 }));
+      (s.setCookies ??= []).push(serializeCookie(DRAFT_COOKIE, "", { maxAge: 0 }));
       s.draft = false;
     },
   };
@@ -158,7 +158,8 @@ export function waitUntil(p: Promise<unknown>) {
 /** Run `fn` after the response has been sent (logging, analytics, cache warming). Edge workers
  *  wait for it (waitUntil). */
 export function after(fn: () => unknown) {
-  store("after").after.push(fn);
+  const s = store("after");
+  (s.after ??= []).push(fn);
 }
 
 /** The current locale (i18n). */

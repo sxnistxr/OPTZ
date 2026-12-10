@@ -161,3 +161,45 @@ test("invalidating while a render runs: its result isn't stored", async () => {
   expect((await (await first).json()).n).toBe(1);
   expect((await (await c.handle(req(), "k", { maxAge: 60 }, produce)).json()).n).toBe(2);
 });
+
+test("warm entries and learned variants survive unrelated invalidation and stay within their origin", async () => {
+  const cache = new ResponseCache(2, 1 << 20);
+  const options = { maxAge: 60 };
+  let renders = 0;
+  const get = (origin: string, language?: string) => {
+    const url = new URL("/a", origin);
+    const request = new Request(url, { headers: language === undefined ? {} : { "accept-language": language } });
+    return cache.handle(request, ResponseCache.key(request, url, options), options, async () => {
+      renders++;
+      return Response.json({ host: url.host, language: request.headers.get("accept-language") }, { headers: { Vary: "Accept-Language" } });
+    });
+  };
+  expect(await (await get("https://a.test")).json()).toEqual({ host: "a.test", language: null });
+  expect(await (await get("https://b.test", "en")).json()).toEqual({ host: "b.test", language: "en" });
+  cache.invalidate((key) => key === "/other");
+  expect(await (await get("https://b.test", "en")).json()).toEqual({ host: "b.test", language: "en" });
+  expect(renders).toBe(2);
+  expect(await (await get("https://a.test", "")).json()).toEqual({ host: "a.test", language: "" });
+  expect(renders).toBe(3);
+  expect(cache.stats.entries).toBe(2);
+  cache.clear();
+  expect(cache.stats.entries).toBe(0);
+  expect(cache.stats.bytes).toBe(0);
+});
+
+test("a response above the cache budget still streams every byte to the caller", async () => {
+  const cache = new ResponseCache(10, 1024);
+  const chunk = new Uint8Array(128).fill(65);
+  const produce = async () => {
+    let remaining = 8;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (remaining-- > 0) controller.enqueue(chunk);
+        else controller.close();
+      },
+    }));
+  };
+  const response = await cache.handle(req(), "/a", { maxAge: 60 }, produce);
+  expect(await response.text()).toBe("A".repeat(1024));
+  expect(cache.stats.entries).toBe(0);
+});

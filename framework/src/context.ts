@@ -11,15 +11,14 @@ export interface RequestStore {
   locals: Locals;
   locale?: string;
   draft: boolean;
-  /** Set-Cookie values to add to the response. */
-  setCookies: Array<string | Promise<string>>;
-  /** Work to run after the response is sent. */
-  after: Array<() => unknown>;
+  /** Set-Cookie values to add to the response (lazily allocated). */
+  setCookies?: Array<string | Promise<string>>;
+  /** Work to run after the response is sent (lazily allocated). */
+  after?: Array<() => unknown>;
   /** Did this request call revalidatePath/revalidateTag? (Actions tell the browser to refresh.) */
   revalidated: boolean;
-  /** Request headers server code read through headers()/cookies(), lowercased: a cached
-   *  response that depends on one the route doesn't vary on mustn't be shared. */
-  reads: Set<string>;
+  /** Request headers server code read through headers()/cookies(), lowercased (lazily allocated). */
+  reads?: Set<string>;
   /** Edge workers: the platform's bindings (KV, D1, R2, secrets) and its waitUntil(). */
   env?: Record<string, unknown>;
   waitUntil?: (p: Promise<unknown>) => void;
@@ -34,21 +33,39 @@ export function store(fn: string): RequestStore {
 }
 
 /** Track raw Request header reads at the user-code boundary, just like headers(). */
-export function trackRequest(req: Request, s: RequestStore | undefined, url = req.url): Request {
+export function trackRequest(req: Request, s: RequestStore | undefined, url = req.url, trackHeaders = true): Request {
   if (!s) return req;
-  const headers = new Proxy(req.headers, {
-    get(t, k) {
-      if (k === "get" || k === "has") return (name: string) => { s.reads.add(name.toLowerCase()); return t[k](name); };
-      if ((k === "entries" || k === "keys" || k === "values" || k === "forEach" || k === Symbol.iterator)) s.reads.add("*");
-      const value = Reflect.get(t, k, t);
-      return typeof value === "function" ? value.bind(t) : value;
-    },
-  });
+  if (!trackHeaders && url === req.url) return req;
+  let headersProxy: Headers | undefined;
+  const getHeaders = () => {
+    if (!headersProxy) {
+      const h = req.headers;
+      const getFn = (name: string) => {
+        (s.reads ??= new Set()).add(name.toLowerCase());
+        return h.get(name);
+      };
+      const hasFn = (name: string) => {
+        (s.reads ??= new Set()).add(name.toLowerCase());
+        return h.has(name);
+      };
+      headersProxy = new Proxy(h, {
+        get(t, k) {
+          if (k === "get") return getFn;
+          if (k === "has") return hasFn;
+          if (k === "entries" || k === "keys" || k === "values" || k === "forEach" || k === Symbol.iterator) (s.reads ??= new Set()).add("*");
+          const value = Reflect.get(t, k, t);
+          return typeof value === "function" ? value.bind(t) : value;
+        },
+      });
+    }
+    return headersProxy;
+  };
+  const cloneFn = () => trackRequest(req.clone(), s, url, trackHeaders);
   return new Proxy(req, {
     get(t, k) {
       if (k === "url") return url;
-      if (k === "headers") return headers;
-      if (k === "clone") return () => trackRequest(t.clone(), s, url);
+      if (k === "headers") return trackHeaders ? getHeaders() : t.headers;
+      if (k === "clone") return cloneFn;
       const value = Reflect.get(t, k, t);
       return typeof value === "function" ? value.bind(t) : value;
     },
@@ -67,17 +84,24 @@ export interface AppServices {
 }
 export const getRevalidator = () => als.getStore()?.services?.revalidator;
 
-export const newStore = (init: Omit<RequestStore, "setCookies" | "after" | "revalidated" | "reads" | "env" | "waitUntil"> & Partial<Pick<RequestStore, "env" | "waitUntil">>): RequestStore => ({ ...init, setCookies: [], after: [], revalidated: false, reads: new Set() });
+export const newStore = (init: Omit<RequestStore, "setCookies" | "after" | "revalidated" | "reads" | "env" | "waitUntil"> & Partial<Pick<RequestStore, "env" | "waitUntil">>): RequestStore => ({
+  services: init.services,
+  request: init.request,
+  url: init.url,
+  locals: init.locals,
+  locale: init.locale,
+  draft: init.draft,
+  revalidated: false,
+  env: init.env,
+  waitUntil: init.waitUntil,
+});
 
 /** Runs `fn` with a fresh request store and applies its cookies and `after()` work. */
 export const withStore = (init: Omit<RequestStore, "setCookies" | "after" | "revalidated" | "reads" | "env" | "waitUntil"> & Partial<Pick<RequestStore, "env" | "waitUntil">>, fn: (s: RequestStore) => Promise<Response>) => inStore(newStore(init), fn);
 
-/** Runs `fn` inside the request's store (entered only where server code can use it: static
- *  files skip it, which keeps them cheap) and applies its cookies and `after()` work. */
-export async function inStore(s: RequestStore, fn: (s: RequestStore) => Promise<Response>): Promise<Response> {
-  const res = await als.run(s, () => fn(s));
+async function finalizeStore(s: RequestStore, res: Response): Promise<Response> {
   let out = res;
-  if (s.setCookies.length) {
+  if (s.setCookies?.length) {
     const cookies = await Promise.all(s.setCookies);
     // Responses from fetch() or Response.redirect() can have immutable headers.
     try {
@@ -88,7 +112,7 @@ export async function inStore(s: RequestStore, fn: (s: RequestStore) => Promise<
     }
     out.headers.set("Cache-Control", "private, no-store");
   }
-  if (s.after.length) {
+  if (s.after?.length) {
     const jobs = s.after;
     const done = new Promise<void>((resolve) =>
       setTimeout(async () => {
@@ -106,6 +130,22 @@ export async function inStore(s: RequestStore, fn: (s: RequestStore) => Promise<
     s.waitUntil?.(done);
   }
   return out;
+}
+
+/** Runs `fn` inside the request's store and returns synchronously when possible. */
+export function inStoreSync(s: RequestStore, fn: (s: RequestStore) => Response | Promise<Response>): Response | Promise<Response> {
+  const out = als.run(s, () => fn(s));
+  if (out instanceof Response) {
+    return s.setCookies?.length || s.after?.length ? finalizeStore(s, out) : out;
+  }
+  return out.then((res) => (s.setCookies?.length || s.after?.length ? finalizeStore(s, res) : res));
+}
+
+/** Runs `fn` inside the request's store (entered only where server code can use it: static
+ *  files skip it, which keeps them cheap) and applies its cookies and `after()` work. */
+export function inStore(s: RequestStore, fn: (s: RequestStore) => Response | Promise<Response>): Promise<Response> {
+  const out = inStoreSync(s, fn);
+  return out instanceof Promise ? out : Promise.resolve(out);
 }
 
 /** Data caches made with cache() (optz/server): dropped by revalidateTag() for their tags. */

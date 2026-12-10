@@ -11,10 +11,11 @@ import { readBody } from "./body";
 import { selectEncoding } from "./encoding";
 import { BOUND_FIELD, tagModule } from "./actions-runtime";
 import { cacheControl, privateResponse, ResponseCache } from "./cache";
-import { als, clearDataCaches, inStore, newStore, trackRequest, type AppServices, type RequestStore } from "./context";
+import { als, clearDataCaches, inStore, inStoreSync, newStore, trackRequest, type AppServices, type RequestStore } from "./context";
 import { apiStaticPath, htmlPath, type Manifest, type ManifestRoute, type ManifestSlot } from "./manifest";
 import { compilePattern, dataPath, fillDestination, inScope, matchRoute, matchSegments, safeDecode } from "./match";
-import { fnv, prerenderHeaders, send, type StaticEntry } from "./static";
+import { fnv, prerenderHeaders, send, sendFast, type StaticEntry } from "./static";
+import { SAFE_NOOP, STATIC_HEADERS } from "./security";
 import type { LocaleInfo } from "./runtime";
 import type { RenderInput, Rendered, SlotInput } from "./render";
 import { PageModules, type PagePublication } from "./page-publication";
@@ -50,9 +51,29 @@ export interface RequestPlatform {
   waitUntil?: (p: Promise<unknown>) => void;
 }
 
+type NativeStaticHandler = (req: Request) => Response | Promise<Response>;
+
 export interface App {
   fetch(req: Request, platform?: RequestPlatform): Promise<Response>;
+  fetchSync(req: Request, platform?: RequestPlatform): Response | Promise<Response>;
+  nativeRoutes?: Record<string, { GET: NativeStaticHandler; HEAD: NativeStaticHandler }>;
+  applyRevalidation(change: RevalidationChange): void;
+  setRevalidationListener(fn: (change: RevalidationChange) => void): void;
   cache: ResponseCache | null;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function hasKeys(obj: object): boolean {
+  return Object.keys(obj).length > 0;
+}
+
+function pathEnd(url: string, start: number): number {
+  const query = url.indexOf("?", start);
+  const fragment = url.indexOf("#", start);
+  if (query === -1) return fragment === -1 ? url.length : fragment;
+  return fragment === -1 ? query : Math.min(query, fragment);
 }
 
 /** A middleware module's functions, limited to its `matcher` paths when it exports one:
@@ -62,8 +83,9 @@ const scopedMiddleware = new WeakMap<Middleware, { run: Middleware; matches: (pa
 export function middlewareFrom(mod: { default?: Middleware | Middleware[]; matcher?: string | string[] }): Middleware[] {
   const list = mod.default ? (Array.isArray(mod.default) ? mod.default : [mod.default]) : [];
   if (!mod.matcher) return list;
-  const patterns = (Array.isArray(mod.matcher) ? mod.matcher : [mod.matcher]).map(compilePattern);
-  const matches = (p: string) => patterns.some((seg) => matchSegments(seg, p) !== null);
+  const matcherRoutes = (Array.isArray(mod.matcher) ? mod.matcher : [mod.matcher]).map((p) => ({ segments: compilePattern(p) }));
+  const matcher = createRouteMatcher(matcherRoutes);
+  const matches = (p: string) => matcher(p) !== null;
   return list.map((mw): Middleware => {
     const wrapped: Middleware = (ctx, next) => matches(ctx.url.pathname) ? mw(ctx, next) : next();
     scopedMiddleware.set(wrapped, { run: mw, matches });
@@ -74,12 +96,41 @@ export function middlewareFrom(mod: { default?: Middleware | Middleware[]; match
 /** Hop-by-hop headers (RFC 9110) and forwarding headers a client could forge: never passed on. */
 const HOP = /^(connection|keep-alive|proxy-authenticate|proxy-authorization|proxy-connection|te|trailer|transfer-encoding|upgrade|host|forwarded|x-forwarded-.*|x-real-ip)$/i;
 
+const JSON_HEADERS = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-cache" });
 const jsonRes = (v: unknown, status = 200, extra?: Record<string, string>) =>
-  new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-cache", ...extra } });
+  extra
+    ? new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-cache", ...extra } })
+    : new Response(JSON.stringify(v), { status, headers: JSON_HEADERS });
 
 /** Streamed responses carry their CSP nonce in this header until middleware is done; then it
  *  is added to the Content-Security-Policy and removed. */
 const NONCE = "x-optz-nonce";
+
+type ApiHandler = (ctx: ApiContext) => Response | Promise<Response>;
+
+function apiError(error: unknown): Response {
+  // A thrown Response (redirect(), readJson()'s 400/415, or your own) is the answer.
+  if (error instanceof Response) return error;
+  if (error instanceof Error && error.name === "NotFound") return jsonRes({ error: error.message || "Not found" }, 404);
+  throw error;
+}
+
+function apiCacheControl(res: Response, rc: RouteCache): Response {
+  if (res.status !== 200 || res.headers.has("cache-control")) return res;
+  const out = new Response(res.body, res);
+  out.headers.set("Cache-Control", cacheControl(rc));
+  return out;
+}
+
+function callApi(handler: ApiHandler, ctx: ApiContext, rc?: RouteCache): Response | Promise<Response> {
+  try {
+    const out = handler(ctx);
+    if (out instanceof Response) return rc ? apiCacheControl(out, rc) : out;
+    return rc ? out.then((res) => apiCacheControl(res, rc), apiError) : out.catch(apiError);
+  } catch (error) {
+    return apiError(error);
+  }
+}
 /** Requests whose response streamed (so only they pay for the nonce header lookup). */
 const streamed = new WeakSet<object>();
 
@@ -126,7 +177,18 @@ export async function createApp({ manifest, config, files, platform, middleware 
   const matchPage = createRouteMatcher(manifest.routes);
   // <Image> rendered on the server offers the widths the optimizer produces.
   const services: AppServices = {};
-  const appStore = (init: Parameters<typeof newStore>[0]) => newStore({ ...init, services });
+  let anyStreamed = false;
+  const appStore = (init: Parameters<typeof newStore>[0]): RequestStore => ({
+    services,
+    request: init.request,
+    url: init.url,
+    locals: init.locals,
+    locale: init.locale,
+    draft: init.draft,
+    revalidated: false,
+    env: init.env,
+    waitUntil: init.waitUntil,
+  });
   /** Serve built files (production) rather than rendering (dev, build). */
   const live = !dev && !prerender;
   const hash = platform.hash ?? fnv;
@@ -134,18 +196,30 @@ export async function createApp({ manifest, config, files, platform, middleware 
   const modules = new PageModules((file) => platform.load(file), prerender);
   // Loaded on first use: a fully static site never pays for React's server renderer.
   let renderMod: Promise<typeof import("./render")> | undefined;
-  const render = () => (renderMod ??= import("./render"));
+  let renderResolved: typeof import("./render") | undefined;
+  const render = () => (renderMod ??= import("./render").then((m) => (renderResolved = m)));
   const proxies = Object.entries(config.proxy ?? {})
     .sort((a, b) => b[0].length - a[0].length)
     .map(([prefix, rule]) => ({ prefix, rule, target: new URL(rule.target) }));
-  const proxyFor = (p: string) => proxies.find((x) => p === x.prefix || p.startsWith(x.prefix + "/"));
+  const proxyFor = (p: string) => {
+    for (let i = 0; i < proxies.length; i++) {
+      const x = proxies[i];
+      if (p === x.prefix || p.startsWith(x.prefix + "/")) return x;
+    }
+    return undefined;
+  };
   // Config redirects, rewrites and headers, compiled once.
   const compiled = <T extends { source: string }>(list: T[] = []) => list.map((r) => ({ ...r, segments: compilePattern(r.source) }));
   const redirectRules = compiled(config.redirects);
   const rewriteRules = compiled(config.rewrites);
-  const headerRules = compiled(config.headers);
+  const headerRules = (config.headers ?? []).map((r) => ({
+    ...r,
+    segments: compilePattern(r.source),
+    entries: Object.entries(r.headers),
+  }));
   const firstMatch = <R extends { segments: ReturnType<typeof compilePattern> }>(rules: R[], path: string) => {
-    for (const r of rules) {
+    for (let i = 0; i < rules.length; i++) {
+      const r = rules[i];
       const params = matchSegments(r.segments, path);
       if (params) return { rule: r, params };
     }
@@ -193,7 +267,17 @@ export async function createApp({ manifest, config, files, platform, middleware 
       return jsonRes({ error: timedOut ? `upstream ${target.origin} didn't answer in time` : `upstream ${target.origin} is not reachable` }, timedOut ? 504 : 502);
     }
   }
-  const assets = (r?: ManifestRoute) => ({ entry: manifest.entry, css: manifest.css, preload: r?.preload ?? [], islands: manifest.islands, fonts: manifest.fonts, dev, build: manifest.builtAt });
+  const defaultAssets = { entry: manifest.entry, css: manifest.css, preload: [] as string[], islands: manifest.islands, fonts: manifest.fonts, dev, build: manifest.builtAt };
+  const routeAssets = new Map<ManifestRoute, typeof defaultAssets>();
+  const assets = (r?: ManifestRoute) => {
+    if (!r) return defaultAssets;
+    let a = routeAssets.get(r);
+    if (!a) {
+      a = { entry: manifest.entry, css: manifest.css, preload: r.preload ?? [], islands: manifest.islands, fonts: manifest.fonts, dev, build: manifest.builtAt };
+      routeAssets.set(r, a);
+    }
+    return a;
+  };
   const i18n = config.i18n;
 
   // Server Actions are tagged up front so pages that render <form action={fn}> get real URLs.
@@ -207,7 +291,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
   const cdnTagged = !!config.server.cdnMaxAge;
   const pageHeadersFor = (path: string): Record<string, string> => {
     if (!cdnTagged) return pageHeaders;
-    const route = matchPage( splitLocale(path).inner)?.route;
+    const route = matchPage(splitLocale(path).inner)?.route;
     const tags = [`optz-path:${path}`, ...(route?.tags ?? [])];
     return { ...pageHeaders, "Cache-Tag": tags.join(","), "Surrogate-Key": tags.join(" ") };
   };
@@ -223,6 +307,64 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const f = files.get(s.file);
     if (f) files.set(s.file, { ...f, type: s.type, cache: s.headers?.["cache-control"] ?? "no-cache", headers: s.headers });
   }
+
+  // Pre-classify middleware once: unscoped STATIC_HEADERS (e.g. secureHeaders()) fold directly
+  // into static response headers; SAFE_NOOP (e.g. csrf()) skips work on GET/HEAD.
+  const mwEntries = middleware.map((mw) => {
+    const s = scopedMiddleware.get(mw);
+    const fn = s ? s.run : mw;
+    const staticHeaders = !s ? (fn as Middleware & { [STATIC_HEADERS]?: Record<string, string> })[STATIC_HEADERS] : undefined;
+    const safeNoop = !!(fn as Middleware & { [SAFE_NOOP]?: boolean })[SAFE_NOOP];
+    return { mw: fn, matches: s ? s.matches : null as ((path: string) => boolean) | null, staticHeaders, safeNoop };
+  });
+  const foldedHeaders: Record<string, string> = {};
+  for (let i = mwEntries.length - 1; i >= 0; i--) {
+    const sh = mwEntries[i].staticHeaders;
+    if (sh) for (const [name, value] of Object.entries(sh)) foldedHeaders[name.toLowerCase()] = value;
+  }
+  const foldedHeaderEntries = Object.entries(foldedHeaders);
+  const hasFoldedHeaders = foldedHeaderEntries.length > 0;
+  const dynamicGetMwEntries = mwEntries.filter((entry) => !entry.staticHeaders && !entry.safeNoop);
+  const foldedEntryCache = hasFoldedHeaders ? new WeakMap<StaticEntry, StaticEntry>() : null;
+  const withFolded = (entry: StaticEntry): StaticEntry => {
+    if (!hasFoldedHeaders) return entry;
+    let cached = foldedEntryCache!.get(entry);
+    if (!cached) {
+      cached = { ...entry, headers: entry.headers ? { ...entry.headers, ...foldedHeaders } : foldedHeaders };
+      foldedEntryCache!.set(entry, cached);
+    }
+    return cached;
+  };
+  const setFoldedHeaders = (response: Response): Response => {
+    for (const [name, value] of foldedHeaderEntries) response.headers.set(name, value);
+    return response;
+  };
+
+  type StaticFastEntry = { entry: StaticEntry; foldedEntry: StaticEntry; route: ManifestRoute };
+  // Direct O(1) lookup table for pre-rendered static pages and prerendered APIs in production.
+  const staticFast = new Map<string, StaticFastEntry>();
+  if (live) {
+    for (const [fileUrl, entry] of files) {
+      if (fileUrl === "/index.html" || fileUrl.endsWith("/index.html")) {
+        const pub = fileUrl === "/index.html" ? "/" : fileUrl.slice(0, -11);
+        const m = matchPage(i18n ? splitLocale(pub).inner : pub);
+        if (m && m.route.kind === "page" && m.route.render === "static") {
+          staticFast.set(pub, { entry, foldedEntry: withFolded(entry), route: m.route });
+        }
+      }
+    }
+    if (F.api) {
+      for (const [pub, s] of Object.entries(manifest.apiStatic ?? {})) {
+        const f = files.get(s.file);
+        const m = matchPage(pub);
+        if (f && m && m.route.kind === "api" && m.route.prerendered) {
+          staticFast.set(pub, { entry: f, foldedEntry: withFolded(f), route: m.route });
+        }
+      }
+    }
+  }
+
+  let revalidationListener: ((change: RevalidationChange) => void) | undefined;
 
   // ---- MCP: app/mcp tools, prompts and resources for AI clients (loaded on first request) ----
   const mcpPath = config.mcp?.path ?? "/mcp";
@@ -246,7 +388,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
               }
               const req = new Request(new URL(path, c.url), { headers });
               const url = new URL(req.url);
-              const res = await run({ request: req, url, locals: {} as Locals }, appStore({ request: req, url, locals: {} as Locals, draft: false }), 0);
+              const ctx = { request: req, url, locals: {} as Locals };
+              const res = await inStore(appStore({ ...ctx, draft: false }), (s) => run(ctx, s));
               await res.body?.cancel();
               return res.status === 200;
             }
@@ -261,7 +404,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
   const configured = config.draft?.secret || env.OPTZ_DRAFT_SECRET || undefined;
   const secret = configured ?? crypto.randomUUID();
   const draftMaxAge = config.draft?.maxAge ?? 86400;
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
   const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const unb64 = (s: string) => {
     try {
@@ -283,7 +426,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     // Sign when enabled, so an idle server never issues an already-expired pooled token.
     // inStore() awaits the cookie without changing draftMode().enable()'s synchronous API.
     const payload = `${Math.floor(Date.now() / 1000) + draftMaxAge}.${b64(crypto.getRandomValues(new Uint8Array(12)))}`;
-    const value = `${payload}.${b64(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload))))}`;
+    const value = `${payload}.${b64(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(payload))))}`;
     return { value, maxAge: draftMaxAge };
   };
   const isDraft = async (req: Request): Promise<boolean> => {
@@ -297,24 +440,24 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const exp = Number(parts[0]);
     if (!Number.isSafeInteger(exp) || exp < Date.now() / 1000) return false;
     const sig = unb64(parts[2]);
-    return !!sig && crypto.subtle.verify("HMAC", key, sig as BufferSource, new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+    return !!sig && crypto.subtle.verify("HMAC", key, sig as BufferSource, encoder.encode(`${parts[0]}.${parts[1]}`));
   };
 
   // ---- incremental static regeneration -------------------------------------------------------
   // Static files are fresh as of manifest.builtAt (or their last regeneration). They go stale
   // after `revalidate` seconds, or when revalidatePath/revalidateTag names them; the next
   // request gets the stale copy while one background render replaces it.
-  const renderedAt = new Map<string, number>();
-  // Bounded: past MAX_STAMPS the oldest are dropped and `floor` remembers them (a page rendered
-  // before the floor counts as stale, which at worst costs an extra regeneration).
+  const renderedAt = new Map<string, { time: number; revision: number }>();
+  // When an invalidation is evicted, older snapshots still count as stale.
   const pathStamps = new Map<string, number>();
   const prefixStamps = new Map<string, number>();
   const tagStamps = new Map<string, number>();
   const MAX_STAMPS = 5000;
   let floor = 0;
-  const stamp = (m: Map<string, number>, k: string, t: number) => {
+  let revision = 0;
+  const stamp = (m: Map<string, number>, k: string) => {
     m.delete(k);
-    m.set(k, t);
+    m.set(k, revision);
     while (m.size > MAX_STAMPS) {
       const [oldest, at] = m.entries().next().value as [string, number];
       m.delete(oldest);
@@ -325,18 +468,18 @@ export async function createApp({ manifest, config, files, platform, middleware 
 
   /** Applies a change in this process: ISR stamps and the response cache. */
   function applyChange(change: RevalidationChange) {
-    const now = Date.now();
-    anyStamps = true;
+    if (!change.paths.length && !change.tags.length) return;
+    revision++;
     for (const { path: p, prefix } of change.paths) {
-      if (prefix) stamp(prefixStamps, p === "/" ? "/" : p + "/", now);
-      stamp(pathStamps, p, now);
+      if (prefix) stamp(prefixStamps, p === "/" ? "/" : p + "/");
+      stamp(pathStamps, p);
       cache?.invalidate((k) => {
         const kp = k.split("\n")[0].split("?")[0];
         return prefix ? kp === p || kp.startsWith(p === "/" ? "/" : p + "/") : kp === p;
       });
     }
     for (const tag of change.tags) {
-      stamp(tagStamps, tag, now);
+      stamp(tagStamps, tag);
       cache?.invalidate((_k, rc) => !!rc.tags?.includes(tag));
     }
     clearDataCaches(change.tags, services);
@@ -345,16 +488,17 @@ export async function createApp({ manifest, config, files, platform, middleware 
   // ---- revalidation beyond this process: peers and the CDN ----
   const rv = config.revalidation;
   const rvSecret = rv?.secret || (typeof process !== "undefined" ? process.env.OPTZ_REVALIDATE_SECRET : undefined) || "";
-  const rvKey = rvSecret ? await crypto.subtle.importKey("raw", new TextEncoder().encode(rvSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]) : null;
+  const rvKey = rvSecret ? await crypto.subtle.importKey("raw", encoder.encode(rvSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]) : null;
   const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
   if (rv?.peers?.length && !rvKey) console.warn("optz: revalidation.peers needs revalidation.secret (or OPTZ_REVALIDATE_SECRET); changes stay on this instance");
 
   /** A change made here: applied, sent to the peers and the CDN. */
   function publish(change: RevalidationChange) {
     applyChange(change);
+    revalidationListener?.(change);
     if (rvKey && rv?.peers?.length) {
       const body = JSON.stringify({ at: Date.now(), change });
-      void crypto.subtle.sign("HMAC", rvKey, new TextEncoder().encode(body)).then((sig) => {
+      void crypto.subtle.sign("HMAC", rvKey, encoder.encode(body)).then((sig) => {
         for (const peer of rv.peers!) {
           globalThis
             .fetch(new URL("/_optz/revalidate", peer), { method: "POST", headers: { "Content-Type": "application/json", "X-Optz-Signature": hex(sig) }, body, signal: AbortSignal.timeout(5000) })
@@ -372,7 +516,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
     }
   }
 
-  /** POST /_optz/revalidate from a peer: a signed change, applied here only. */
+  /** POST /_optz/revalidate from a peer: a signed change, applied here and in this host's sibling
+   *  workers (through the supervisor), but not sent on to the peers again. */
   async function receiveRevalidation(req: Request): Promise<Response> {
     if (req.method !== "POST" || !rvKey) return jsonRes({ error: "not found" }, 404);
     const sig = req.headers.get("x-optz-signature") ?? "";
@@ -384,7 +529,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     if (!(await crypto.subtle.verify("HMAC", rvKey, bytes, body as BufferSource))) return jsonRes({ error: "bad signature" }, 403);
     let msg: { at?: number; change?: RevalidationChange };
     try {
-      msg = JSON.parse(new TextDecoder().decode(body));
+      msg = JSON.parse(decoder.decode(body));
     } catch {
       return jsonRes({ error: "bad body" }, 400);
     }
@@ -392,7 +537,9 @@ export async function createApp({ manifest, config, files, platform, middleware 
     if (typeof msg.at !== "number" || Math.abs(Date.now() - msg.at) > 60_000 || !msg.change) return jsonRes({ error: "stale or malformed" }, 400);
     const paths = (msg.change.paths ?? []).filter((p) => typeof p?.path === "string" && p.path.startsWith("/"));
     const tags = (msg.change.tags ?? []).filter((t) => typeof t === "string");
-    applyChange({ paths: paths.map((p) => ({ path: p.path, prefix: !!p.prefix })), tags });
+    const change: RevalidationChange = { paths: paths.map((p) => ({ path: p.path, prefix: !!p.prefix })), tags };
+    applyChange(change);
+    revalidationListener?.(change);
     return jsonRes({ ok: true });
   }
 
@@ -405,16 +552,14 @@ export async function createApp({ manifest, config, files, platform, middleware 
     },
   };
 
-  let anyStamps = false;
   function isStale(path: string, r: ManifestRoute): boolean {
-    // The common case, checked first: nothing can make this page stale.
-    if (r.revalidate === undefined && !anyStamps) return false;
-    const at = renderedAt.get(path) ?? manifest.builtAt;
-    if (r.revalidate !== undefined && Date.now() - at > r.revalidate * 1000) return true;
-    if (floor > at) return true;
-    if ((pathStamps.get(path) ?? 0) > at) return true;
-    for (const [prefix, t] of prefixStamps) if (t > at && (path === prefix || path.startsWith(prefix))) return true;
-    for (const t of r.tags ?? []) if ((tagStamps.get(t) ?? 0) > at) return true;
+    if (r.revalidate === undefined && revision === 0) return false;
+    const rendered = renderedAt.get(path);
+    if (r.revalidate !== undefined && Date.now() - (rendered?.time ?? manifest.builtAt) > r.revalidate * 1000) return true;
+    const lastRevision = rendered?.revision ?? 0;
+    if (floor > lastRevision || (pathStamps.get(path) ?? 0) > lastRevision) return true;
+    for (const [prefix, at] of prefixStamps) if (at > lastRevision && path.startsWith(prefix)) return true;
+    for (const tag of r.tags ?? []) if ((tagStamps.get(tag) ?? 0) > lastRevision) return true;
     return false;
   }
 
@@ -434,7 +579,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
   function regenerate(trigger: MiddlewareContext, s: RequestStore, r: ManifestRoute, publicPath: string, inner: string, params: Record<string, string>, locale?: string) {
     if (regenerating.has(publicPath)) return;
     regenerating.add(publicPath);
-    const started = Date.now();
+    const started = { time: Date.now(), revision };
     const ctx = anonymous(trigger.url, publicPath);
     // Its own request store, too: headers() and cookies() in the loader see the anonymous request.
     const task = als.run(appStore({ request: ctx.request, url: ctx.url, locals: ctx.locals, locale, draft: false, env: s.env, waitUntil: s.waitUntil }), () => (async () => {
@@ -442,27 +587,37 @@ export async function createApp({ manifest, config, files, platform, middleware 
         const mod = await modules.load<Record<string, unknown>>(r.file);
         const res = await (mod.GET as (c: ApiContext) => Promise<Response>)({ ...ctx, params });
         if (res.status !== 200) return;
-        if (als.getStore()!.setCookies.length) throw new Error("Prerendered API responses must not set cookies");
+        if (als.getStore()!.setCookies?.length) throw new Error("Prerendered API responses must not set cookies");
         const headers = prerenderHeaders(res.headers);
-        files.set(apiStaticPath(publicPath), { ...entryOf(new Uint8Array(await res.arrayBuffer()), res.headers.get("content-type") ?? "application/json", headers["cache-control"] ?? "no-cache"), headers });
+        const entry = { ...entryOf(new Uint8Array(await res.arrayBuffer()), res.headers.get("content-type") ?? "application/json", headers["cache-control"] ?? "no-cache"), headers };
+        files.set(apiStaticPath(publicPath), entry);
         renderedAt.set(publicPath, started);
+        if (live) {
+          const sf: StaticFastEntry = { entry, foldedEntry: withFolded(entry), route: r };
+          staticFast.set(publicPath, sf);
+        }
       } else {
-        const { renderPage, headTags } = await render();
+        const { renderPage, headTags } = renderResolved ?? (await render());
         const input = await renderInput(r, ctx, publicPath, inner, params, locale);
         await input.publication.publish(async () => {
           const out = await renderPage(input, assets(r), config);
           if (out.kind === "notFound") {
             files.delete(htmlPath(publicPath));
             files.delete(dataPath(publicPath));
+            staticFast.delete(publicPath);
           }
           if (out.kind !== "page" || out.status !== 200) return;
           const payload = JSON.stringify({ ...out.payload, headHtml: headTags(out.payload.head, config, publicPath, localeInfo(locale)), lang: locale ?? config.lang });
-          const page = { ...entryOf(new TextEncoder().encode(out.html), "text/html; charset=utf-8", htmlCache), headers: pageHeadersFor(publicPath) };
-          const data = entryOf(new TextEncoder().encode(payload), "application/json", "no-cache");
+          const page = { ...entryOf(encoder.encode(out.html), "text/html; charset=utf-8", htmlCache), headers: pageHeadersFor(publicPath) };
+          const data = entryOf(encoder.encode(payload), "application/json", "no-cache");
           // Publish the two representations together, with no asynchronous work between them.
           files.set(htmlPath(publicPath), page);
           files.set(dataPath(publicPath), data);
           renderedAt.set(publicPath, started);
+          if (live) {
+            const sf: StaticFastEntry = { entry: page, foldedEntry: withFolded(page), route: r };
+            staticFast.set(publicPath, sf);
+          }
         });
       }
     })()
@@ -511,20 +666,46 @@ export async function createApp({ manifest, config, files, platform, middleware 
     draft = false,
     slotOverride?: Parameters<typeof slotInputs>[2],
   ): Promise<RenderInput & { publication: PagePublication }> {
-    const producer = modules.publication(r.og, publicPath);
-    const [page, layouts, error, loading, publication] = await Promise.all([
-      modules.load<PageModule>(r.file),
-      Promise.all(r.layouts.map((l) => modules.load<LayoutModule>(l))),
-      r.error ? modules.load<ErrorModule>(r.error) : undefined,
-      r.loading ? modules.load<RenderInput["loading"]>(r.loading) : undefined,
-      producer,
-    ]);
+    const pubOrPromise = modules.publication(r.og, publicPath);
+    let page = modules.getSync<PageModule>(r.file);
+    let layouts: LayoutModule[] | undefined;
+    if (r.layouts.length === 0) layouts = [];
+    else {
+      let allLoaded = true;
+      const arr = new Array<LayoutModule>(r.layouts.length);
+      for (let i = 0; i < r.layouts.length; i++) {
+        const lm = modules.getSync<LayoutModule>(r.layouts[i]);
+        if (!lm) { allLoaded = false; break; }
+        arr[i] = lm;
+      }
+      if (allLoaded) layouts = arr;
+    }
+    let error = r.error ? modules.getSync<ErrorModule>(r.error) : undefined;
+    let loading = r.loading ? modules.getSync<RenderInput["loading"]>(r.loading) : undefined;
+    let publication: PagePublication;
+
+    if (page && layouts && (!r.error || error) && (!r.loading || loading) && !(pubOrPromise instanceof Promise)) {
+      publication = pubOrPromise;
+    } else {
+      const [p, l, err, ld, pub] = await Promise.all([
+        page ?? modules.load<PageModule>(r.file),
+        layouts ?? Promise.all(r.layouts.map((lf) => modules.load<LayoutModule>(lf))),
+        r.error ? (error ?? modules.load<ErrorModule>(r.error)) : undefined,
+        r.loading ? (loading ?? modules.load<RenderInput["loading"]>(r.loading)) : undefined,
+        pubOrPromise,
+      ]);
+      page = p;
+      layouts = l;
+      error = err;
+      loading = ld;
+      publication = pub;
+    }
     const input: RenderInput & { publication: PagePublication } = {
       page,
       layouts,
       error,
       loading,
-      slots: await slotInputs(r, inner, slotOverride),
+      slots: manifest.slots?.length ? await slotInputs(r, inner, slotOverride) : undefined,
       pattern: r.pattern,
       segments: r.segments,
       render: r.render,
@@ -561,7 +742,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     }
     if (encoding === "gzip" && platform.gzip) {
       h["Content-Encoding"] = "gzip";
-      return new Response(platform.gzip(new TextEncoder().encode(body)) as BodyInit, { status, headers: h });
+      return new Response(platform.gzip(encoder.encode(body)) as BodyInit, { status, headers: h });
     }
     return new Response(body, { status, headers: h });
   }
@@ -570,6 +751,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     if (out.kind === "redirect") return out.response;
     if (out.kind === "notFound") return notFound(ctx);
     if (out.kind === "stream") {
+      anyStreamed = true;
       streamed.add(ctx);
       return new Response(out.stream, {
         status: out.status,
@@ -579,20 +761,25 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return html(out.html, ctx.request, out.status, extra);
   }
 
+
   const withCache = (ctx: MiddlewareContext, rc: RouteCache | undefined, produce: () => Promise<Response>) => {
     rc ??= config.cache.default;
-    if (Object.keys(ctx.locals).length) return produce().then(privateResponse);
+    if (hasKeys(ctx.locals)) return produce().then(privateResponse);
     if (!cache || !rc || (ctx.request.method !== "GET" && ctx.request.method !== "HEAD")) return produce();
-    const vary = new Set(["accept-encoding", ...(rc.vary ?? []).map((v) => v.toLowerCase())]);
+
+    const store = als.getStore();
+    let vary: Set<string> | undefined;
+    const privateInputs = () => {
+      if (store?.setCookies?.length || store?.draft) return true;
+      if (!store?.reads?.size) return false;
+      vary ??= new Set(rc.vary?.map((name) => name.toLowerCase()));
+      for (const name of store.reads) if (!vary.has(name)) return true;
+      return false;
+    };
+    if (privateInputs()) return produce().then(privateResponse);
     return cache.handle(ctx.request, ResponseCache.key(ctx.request, ctx.url, rc), rc, async () => {
       const res = await produce();
-      // It read request headers (headers(), cookies()) the route doesn't vary on: the response is
-      // this visitor's, so it's neither stored nor shared by a CDN.
-      const reads = als.getStore()?.reads;
-      if (als.getStore()?.setCookies.length || (reads && [...reads].some((h) => !vary.has(h)) && !res.headers.get("vary")?.includes("*"))) {
-        return privateResponse(res);
-      }
-      return res;
+      return privateInputs() || hasKeys(ctx.locals) ? privateResponse(res) : res;
     });
   };
 
@@ -773,42 +960,112 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return withCache(ctx, { maxAge: 3600, staleWhileRevalidate: 86400 }, async () => {
       const page = await modules.load<PageModule>(route.file);
       let data: unknown = null;
-      if (page.loader) data = await page.loader({ url: ctx.url, request: ctx.request, locals: ctx.locals, params: m.params, locale });
+      if (page.loader) data = await page.loader({ url: ctx.url, request: trackRequest(ctx.request, als.getStore()), locals: ctx.locals, params: m.params, locale });
       const png = await platform.og!(await modules.load(route.og!), { params: m.params, data, locale });
       return new Response(png as BodyInit, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=3600" } });
     });
   }
 
+  const hasProxies = proxies.length > 0;
+  const hasRedirects = redirectRules.length > 0;
+  const hasRewrites = rewriteRules.length > 0;
+  const hasHeaderRules = headerRules.length > 0;
+  const hasStaticRedirects = hasKeys(manifest.redirects);
+  const hasIntercepts = !!(manifest.intercepts?.length || manifest.slots?.some((x) => x.intercepts.length));
+  const hasMiddleware = middleware.length > 0;
+  const canCacheResponses = cache !== null;
+  const canFastStaticTerminal =
+    live &&
+    !hasProxies &&
+    !hasRedirects &&
+    !hasStaticRedirects &&
+    !hasIntercepts;
+  const canFastMw =
+    canFastStaticTerminal &&
+    !hasRewrites &&
+    !hasHeaderRules &&
+    !i18n &&
+    !F.requestLog;
+
+
+  const hasDynamicGetMw = (path: string) => dynamicGetMwEntries.some((entry) => !entry.matches || entry.matches(path));
+
+  const nativeMode = typeof Bun !== "undefined" && live ? config.server.nativeStatic : false;
+  const nativeRoutes: App["nativeRoutes"] = nativeMode ? {} : undefined;
+  if (nativeRoutes) {
+    const register = (path: string, handler: NativeStaticHandler) => {
+      // Bun patterns and decoded/normalized URL aliases must not change OPTZ route identity.
+      if (!/^\/[a-zA-Z0-9._~/-]*$/.test(path) || path.includes("//")) return;
+      const dispatch: NativeStaticHandler = (req) => {
+        const url = req.url;
+        const start = url.indexOf("/", url.indexOf("://") + 3);
+        const end = pathEnd(url, start);
+        return start !== -1 && end - start === path.length && url.startsWith(path, start) ? handler(req) : fetchSync(req);
+      };
+      nativeRoutes[path] = { GET: dispatch, HEAD: dispatch };
+    };
+    for (const [path, entry] of files) {
+      if (path.startsWith("/assets/") && (nativeMode === "all" || (!entry.br && !entry.gz))) {
+        register(path, (req) => send(entry, req));
+      }
+    }
+    if (canFastMw && !draftPossible) {
+      for (const [path, { route, entry }] of staticFast) {
+        if (path.startsWith("/_optz/") || path.startsWith("/assets/") || (mcpOn && path === mcpPath) || hasDynamicGetMw(path)) continue;
+        if (nativeMode === "auto" && (entry.br || entry.gz || route.revalidate !== undefined || config.server.cdnMaxAge || route.tags?.length || config.revalidation)) continue;
+        register(path, (req) => {
+          const current = staticFast.get(path);
+          if (!draftPossible && current && !isStale(path, current.route)) return sendPublicEntry(current.foldedEntry, req.headers, req.method === "HEAD");
+          return fetchSlow(req, undefined, path);
+        });
+      }
+    }
+  }
+
   // ---- routing ------------------------------------------------------------------------------
+  function credentialResponse(res: Response, headers: Headers): Response {
+    return headers.has("cookie") || headers.has("authorization") ? privateResponse(res) : res;
+  }
+
+  function sendPublicEntry(entry: StaticEntry, headers: Headers, isHead: boolean, status = 200): Response {
+    return credentialResponse(sendFast(entry, headers, isHead, status), headers);
+  }
+
   /** Dispatch a logical route, preserving draft privacy and page publication eligibility. */
   async function route(ctx: MiddlewareContext, s: RequestStore, rewrites = 0): Promise<Response> {
     const { request: req, url } = ctx;
     const p = url.pathname;
-    if (proxies.length) {
+    if (hasProxies) {
       const px = proxyFor(p);
       if (px) return proxy(req, url, px);
     }
-    if (p.length > 1 && p.endsWith("/")) return new Response(null, { status: 308, headers: { Location: p.replace(/\/+$/, "") + url.search } });
+    // Leading slashes collapse to one, so "//evil.com/" redirects to "/evil.com", never to another host.
+    if (p.length > 1 && p.charCodeAt(p.length - 1) === 47) return new Response(null, { status: 308, headers: { Location: "/" + p.replace(/^\/+/, "").replace(/\/+$/, "") + url.search } });
     // The request store is complete before any branch runs: draft and locale are the same for
     // pages, their data, actions and API routes.
-    s.draft = await isDraft(req);
-    s.locale = splitLocale(p).locale;
-    if (mcpOn && p === mcpPath) return inStore(s, async () => (await mcp()).handle(ctx));
-    if (p === "/_optz/revalidate") return receiveRevalidation(req);
-    if (p.startsWith("/_optz/action/")) return inStore(s, () => action(ctx, s));
-    if (p.startsWith("/_optz/data/") && p.endsWith(".json")) return inStore(s, () => data(ctx, s));
-    if (p.startsWith("/_optz/og/") && p.endsWith(".png")) return inStore(s, () => og(ctx));
-    if (p === "/_optz/404" && prerender) return notFound(ctx, url.searchParams.get("locale") ?? undefined);
-    if (p === "/_optz/image") return F.images && platform.images ? platform.images(req, url, files) : notFound(ctx);
-    if (p === "/_optz/speculation.json" && files.has(p)) return send(files.get(p)!, req);
-    if (p.startsWith("/_optz/")) return notFound(ctx);
+    s.draft = draftPossible ? await isDraft(req) : false;
+    if (i18n) s.locale = splitLocale(p).locale;
+    if (mcpOn && p === mcpPath) return (await mcp()).handle(ctx);
+    if (p.charCodeAt(1) === 95 && p.startsWith("/_optz/")) {
+      if (p === "/_optz/revalidate") return receiveRevalidation(req);
+      if (p.startsWith("/_optz/action/")) return action(ctx, s);
+      if (p.startsWith("/_optz/data/") && p.endsWith(".json")) return data(ctx, s);
+      if (p.startsWith("/_optz/og/") && p.endsWith(".png")) return og(ctx);
+      if (p === "/_optz/404" && prerender) return notFound(ctx, url.searchParams.get("locale") ?? undefined);
+      if (p === "/_optz/image") return F.images && platform.images ? platform.images(req, url, files) : notFound(ctx);
+      if (p === "/_optz/speculation.json") {
+        const spec = files.get(p);
+        if (spec) return send(spec, req);
+      }
+      return notFound(ctx);
+    }
 
     // Config redirects and rewrites, in route syntax.
-    if (redirectRules.length) {
+    if (hasRedirects) {
       const r = firstMatch(redirectRules, p);
       if (r) return new Response(null, { status: r.rule.permanent ? 308 : 307, headers: { Location: fillDestination(r.rule.destination, r.params) + (r.rule.destination.includes("?") ? "" : url.search) } });
     }
-    if (rewriteRules.length && rewrites < 4) {
+    if (hasRewrites && rewrites < 4) {
       const r = firstMatch(rewriteRules, p);
       if (r) {
         const dest = new URL(fillDestination(r.rule.destination, r.params), url);
@@ -824,54 +1081,74 @@ export async function createApp({ manifest, config, files, platform, middleware 
     }
 
     // i18n: /fr/x -> locale fr, route /x. The default locale has no prefix unless prefixDefault.
-    const { locale, inner, prefixed } = splitLocale(p);
-    s.locale = locale;
-    if (i18n && locale) {
-      if (prefixed && locale === i18n.defaultLocale && !i18n.prefixDefault) return new Response(null, { status: 308, headers: { Location: inner + url.search } });
-      if (!prefixed && (i18n.prefixDefault || (p === "/" && i18n.detect !== false))) {
-        const cookie = req.headers.get("cookie")?.match(/(?:^|;\s*)optz-locale=([^;]+)/)?.[1];
-        const want = (cookie && i18n.locales.includes(cookie) ? cookie : undefined) ?? (p === "/" && i18n.detect !== false ? pickLocale(req.headers.get("accept-language"), i18n.locales) : undefined) ?? i18n.defaultLocale;
-        if (want !== i18n.defaultLocale || i18n.prefixDefault) return new Response(null, { status: 307, headers: { Location: localized(inner, want) + url.search, Vary: "Accept-Language, Cookie" } });
+    let locale: string | undefined;
+    let inner = p;
+    if (i18n) {
+      const sp = splitLocale(p);
+      locale = sp.locale;
+      inner = sp.inner;
+      s.locale = locale;
+      if (locale) {
+        if (sp.prefixed && locale === i18n.defaultLocale && !i18n.prefixDefault) return new Response(null, { status: 308, headers: { Location: inner + url.search } });
+        if (!sp.prefixed && (i18n.prefixDefault || (p === "/" && i18n.detect !== false))) {
+          const cookie = req.headers.get("cookie")?.match(/(?:^|;\s*)optz-locale=([^;]+)/)?.[1];
+          const want = (cookie && i18n.locales.includes(cookie) ? cookie : undefined) ?? (p === "/" && i18n.detect !== false ? pickLocale(req.headers.get("accept-language"), i18n.locales) : undefined) ?? i18n.defaultLocale;
+          if (want !== i18n.defaultLocale || i18n.prefixDefault) return new Response(null, { status: 307, headers: { Location: localized(inner, want) + url.search, Vary: "Accept-Language, Cookie" } });
+        }
       }
     }
 
+    const isGetHead = req.method === "GET" || req.method === "HEAD";
+
     // Pages only answer GET and HEAD; a redirect left by a page is no exception.
-    const redir = req.method === "GET" || req.method === "HEAD" ? manifest.redirects[p] : undefined;
-    if (redir) return new Response(null, { status: redir.status, headers: { Location: redir.location } });
+    if (hasStaticRedirects && isGetHead) {
+      const redir = manifest.redirects[p];
+      if (redir) return new Response(null, { status: redir.status, headers: { Location: redir.location } });
+    }
 
     // Intercepting routes: in-app navigation from inside their folder. X-Optz-From says which
     // page the navigation started on; it's a request header, so the page it names must be one
     // this visitor may see (the middleware lets a GET for it through) before it's rendered.
-    const claimed = hasIntercepts && req.headers.get("x-optz-swap") ? req.headers.get("x-optz-from") : null;
-    const from = claimed && claimed.startsWith("/") && !claimed.startsWith("//") && (await allowedBy(claimed, req)) ? claimed.split(/[?#]/)[0] : null;
-    if (from) {
-      const fromInner = splitLocale(from).inner;
-      const headers = { "Cache-Control": "no-store", Vary: "X-Optz-From" };
-      for (const slot of manifest.slots ?? []) {
-        for (const ir of slot.intercepts) {
+    if (hasIntercepts) {
+      const claimed = req.headers.get("x-optz-swap") ? req.headers.get("x-optz-from") : null;
+      const from = claimed && claimed.startsWith("/") && !claimed.startsWith("//") && (await allowedBy(claimed, req)) ? claimed.split(/[?#]/)[0] : null;
+      if (from) {
+        const fromInner = i18n ? splitLocale(from).inner : from;
+        const headers = { "Cache-Control": "no-store", Vary: "X-Optz-From" };
+        for (const slot of manifest.slots ?? []) {
+          for (const ir of slot.intercepts) {
+            const params = matchSegments(ir.segments, inner);
+            if (!params || !ir.scope || !inScope(ir.scope, fromInner)) continue;
+            const under = matchPage(fromInner);
+            if (!under || under.route.kind !== "page" || !under.route.layouts.includes(slot.layout)) continue;
+            const targetRoute = under.route, uparams = under.params;
+            const { renderPage } = renderResolved ?? (await render());
+            const input = await renderInput(targetRoute, ctx, p, fromInner, uparams, locale, false, { slot, route: ir, params });
+            return finish(await renderPage(input, assets(targetRoute), config), ctx, headers);
+          }
+        }
+        for (const ir of manifest.intercepts ?? []) {
           const params = matchSegments(ir.segments, inner);
           if (!params || !ir.scope || !inScope(ir.scope, fromInner)) continue;
-          const under = matchPage( fromInner);
-          if (!under || under.route.kind !== "page" || !under.route.layouts.includes(slot.layout)) continue;
-          const route = under.route, uparams = under.params;
-          return inStore(s, async () => {
-            const { renderPage } = await render();
-            const input = await renderInput(route, ctx, p, fromInner, uparams, locale, false, { slot, route: ir, params });
-            return finish(await renderPage(input, assets(route), config), ctx, headers);
-          });
-        }
-      }
-      for (const ir of manifest.intercepts ?? []) {
-        const params = matchSegments(ir.segments, inner);
-        if (!params || !ir.scope || !inScope(ir.scope, fromInner)) continue;
-        return inStore(s, async () => {
-          const { renderPage } = await render();
+          const { renderPage } = renderResolved ?? (await render());
           return finish(await renderPage(await renderInput(ir, ctx, p, inner, params, locale), assets(ir), config), ctx, headers);
-        });
+        }
       }
     }
 
-    const m = matchPage( inner);
+    // Direct O(1) static page / prerendered API hit in production.
+    if (live && !s.draft && isGetHead) {
+      const sf = staticFast.get(p);
+      if (sf) {
+        if (isStale(p, sf.route)) {
+          const m = matchPage(inner);
+          if (m) regenerate(ctx, s, sf.route, p, inner, m.params, locale);
+        }
+        return send(sf.entry, req);
+      }
+    }
+
+    const m = matchPage(inner);
     if (!m) {
       const f = files.get(p);
       if (f && !p.endsWith(".html")) return send(f, req);
@@ -882,36 +1159,28 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const r = m.route;
     if (r.kind === "api") {
       if (!F.api) return notFound(ctx);
-      if (r.prerendered && (req.method === "GET" || req.method === "HEAD") && live) {
+      if (r.prerendered && isGetHead && live) {
         const f = files.get(apiStaticPath(p)) ?? files.get(manifest.apiStatic?.[p]?.file ?? "");
         if (f) {
           if (isStale(p, r)) regenerate(ctx, s, r, p, inner, m.params, locale);
           return send(f, req);
         }
       }
-      const mod = await modules.load<Record<string, unknown> & ApiModule>(r.file);
-      const handler = (mod[req.method] ?? (req.method === "HEAD" ? mod.GET : undefined)) as ((c: ApiContext) => Response | Promise<Response>) | undefined;
+      const mod = modules.getSync<Record<string, unknown> & ApiModule>(r.file) ?? (await modules.load<Record<string, unknown> & ApiModule>(r.file));
+      const handler = (mod[req.method] ?? (req.method === "HEAD" ? mod.GET : undefined)) as ApiHandler | undefined;
       if (typeof handler !== "function") {
         const allow = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].filter((k) => typeof mod[k] === "function" || (k === "HEAD" && typeof mod.GET === "function")).join(", ");
         return jsonRes({ error: `${req.method} isn't allowed here` }, 405, { Allow: allow });
       }
-      const run = async () => {
-        let res: Response;
-        try {
-          res = await handler({ ...ctx, request: trackRequest(ctx.request, s), params: m.params });
-        } catch (e) {
-          // A thrown Response (redirect(), readJson()'s 400/415, or your own) is the answer.
-          if (e instanceof Response) return e;
-          if (e instanceof Error && e.name === "NotFound") return jsonRes({ error: e.message || "Not found" }, 404);
-          throw e;
-        }
-        const rc = mod.cache ?? config.cache.default;
-        if (rc && !res.headers.has("cache-control") && res.status === 200) res.headers.set("Cache-Control", cacheControl(rc));
-        return res;
-      };
-      return inStore(s, () => (req.method === "GET" || req.method === "HEAD" ? withCache(ctx, mod.cache, run) : run()));
+      const rc = mod.cache ?? config.cache.default;
+
+      const tracked = isGetHead && cache && rc ? trackRequest(req, s) : req;
+      const produce = () => Promise.resolve(callApi(handler, { request: tracked, url, locals: ctx.locals, params: m.params }, rc));
+      // Every GET/HEAD goes through withCache, even with no response cache: it keeps responses built
+      // from middleware locals private, so a CDN never shares one visitor's API answer.
+      return isGetHead ? withCache(ctx, rc, produce) : produce();
     }
-    if (req.method !== "GET" && req.method !== "HEAD") return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+    if (!isGetHead) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 
     const draft = s.draft;
     if (live && !draft && r.render === "static") {
@@ -923,18 +1192,30 @@ export async function createApp({ manifest, config, files, platform, middleware 
       if (!r.dynamicParams) return notFound(ctx, locale);
       // Params paths() didn't list: render once, keep it like a built page (bounded by the
       // cache). Shared by everyone, so rendered from an anonymous request.
-      const input = await renderInput(r, anonymous(url, p), p, inner, m.params, locale);
-      const anon = input.ctx;
-      const produce = () => als.run(appStore({ request: anon.request!, url: anon.url, locals: anon.locals, locale, draft: false }), async () => {
-        const { renderPage } = await render();
+      const anon = anonymous(url, p);
+      const anonymousStore = appStore({ ...anon, locale, draft: false });
+      const input = await als.run(anonymousStore, () => renderInput(r, anon, p, inner, m.params, locale));
+      const produce = () => als.run(anonymousStore, async () => {
+        const { renderPage } = renderResolved ?? (await render());
         return finish(await renderPage(input, assets(r), config), ctx);
       });
-      return inStore(s, () => input.publication.respond(produce, () =>
-        withCache(ctx, { maxAge: r.revalidate ?? 31536000, staleWhileRevalidate: r.revalidate ? 31536000 : undefined, tags: r.tags }, produce)));
+      return input.publication.respond(produce, () =>
+        withCache(ctx, { maxAge: r.revalidate ?? 31536000, staleWhileRevalidate: r.revalidate ? 31536000 : undefined, tags: r.tags }, produce));
     }
     if (live && !draft && r.render === "client" && r.shell) {
       const f = files.get(r.shell);
       if (f) return send(f, req);
+    }
+    // Fast synchronous cache hit for warm dynamic SSR pages before allocating RenderInput.
+    if (r.render === "dynamic" && !draft && cache && !s.reads && !s.setCookies?.length && !hasKeys(ctx.locals)) {
+      const syncPage = modules.getSync<PageModule>(r.file);
+      if (syncPage && modules.isProducerReady(r.og)) {
+        const rc = syncPage.cache ?? config.cache.default;
+        if (rc) {
+          const hit = cache.tryHit(req, ResponseCache.key(req, url, rc));
+          if (hit) return hit;
+        }
+      }
     }
     // Client-rendered shells are built once for every param value: no params, no loader.
     const shell = r.render === "client";
@@ -943,18 +1224,16 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const rc = r.render === "dynamic" && !draft ? (input.page.cache ?? config.cache.default) : undefined;
     const stream = F.streaming && !prerender && r.render === "dynamic" && !(cache && rc);
     const produce = async () => {
-      const { renderPage } = await render();
+      const { renderPage } = renderResolved ?? (await render());
       return finish(await renderPage(input, assets(r), config, { stream }), ctx, draft ? { "Cache-Control": "private, no-store" } : undefined);
     };
-    return inStore(s, () => input.publication.respond(produce, () => rc ? withCache(ctx, rc, produce) : produce()));
+    return input.publication.respond(produce, () => rc ? withCache(ctx, rc, produce) : produce());
   }
-
-  const hasIntercepts = !!(manifest.intercepts?.length || manifest.slots?.some((x) => x.intercepts.length));
 
   /** Would the middleware let this visitor GET `path`? Runs the chain with this request's
    *  headers and a stand-in for the page (so nothing renders). */
   async function allowedBy(path: string, req: Request): Promise<boolean> {
-    if (!middleware.length) return true;
+    if (!hasMiddleware) return true;
     let u: URL;
     try {
       u = new URL(path, req.url);
@@ -967,7 +1246,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const r = new Request(u, { headers });
     const ctx: MiddlewareContext = { request: r, url: u, locals: {} as Locals };
     try {
-      let res = await run(ctx, appStore({ request: r, url: u, locals: ctx.locals, draft: false }), 0, () => Promise.resolve(new Response(null, { status: 200 })));
+      const s = appStore({ request: r, url: u, locals: ctx.locals, draft: false });
+      const res = await als.run(s, () => run(ctx, s, () => Promise.resolve(new Response(null, { status: 200 }))));
       return res.status >= 200 && res.status < 300;
     } catch {
       return false;
@@ -980,8 +1260,10 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const urls = new Map<string, URL>();
     const add = (u: URL) => {
       urls.set(u.href, u);
-      const inner = splitLocale(u.pathname).inner;
-      if (inner !== u.pathname) { const v = new URL(u); v.pathname = inner; urls.set(v.href, v); }
+      if (i18n) {
+        const inner = splitLocale(u.pathname).inner;
+        if (inner !== u.pathname) { const v = new URL(u); v.pathname = inner; urls.set(v.href, v); }
+      }
     };
     let u = new URL(url);
     add(u);
@@ -998,8 +1280,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
       if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
         u = new URL(u); u.pathname = u.pathname.replace(/\/+$/, ""); add(u); break;
       }
-      if (proxyFor(u.pathname) || firstMatch(redirectRules, u.pathname) || hops === 4) break;
-      const r = firstMatch(rewriteRules, u.pathname);
+      if ((hasProxies && proxyFor(u.pathname)) || (hasRedirects && firstMatch(redirectRules, u.pathname)) || hops === 4) break;
+      const r = hasRewrites ? firstMatch(rewriteRules, u.pathname) : null;
       if (!r) break;
       const dest = new URL(fillDestination(r.rule.destination, r.params), u);
       if (dest.origin !== url.origin) break;
@@ -1009,58 +1291,206 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return [...urls.values()];
   }
 
-  const run = (ctx: MiddlewareContext, s: RequestStore, _i: number, finish = () => route(ctx, s)): Promise<Response> => {
-    if (!middleware.length) return finish();
+  function errorResponse(req: Request, p: string, e: unknown): Response {
+    console.error(`optz: ${req.method} ${p}:`, e);
+    const msg = dev ? `<pre>${String((e as Error)?.stack ?? e).replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`)}</pre>` : "<h1>Internal server error</h1>";
+    return new Response(`<!doctype html><meta charset="utf-8"><title>Error</title>${msg}`, { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } });
+  }
+
+  const run = (ctx: MiddlewareContext, s: RequestStore, finish?: () => Promise<Response>): Promise<Response> => {
+    const customFinish = finish !== undefined;
+    if (!hasMiddleware) return customFinish ? finish() : route(ctx, s);
+    const p = ctx.url.pathname;
+    // Fast path: when no rewrite/i18n/trailing-slash/data/og alias can produce a second policy URL,
+    // skip policyUrls() and chain allocation entirely, running inside a single als.run() scope.
+    if (
+      !hasRewrites &&
+      !i18n &&
+      !(p.length > 1 && p.charCodeAt(p.length - 1) === 47) &&
+      !(p.charCodeAt(1) === 95 && (p.startsWith("/_optz/data/") || p.startsWith("/_optz/og/")))
+    ) {
+      const len = mwEntries.length;
+      let firstIdx = -1;
+      for (let i = 0; i < len; i++) {
+        const e = mwEntries[i];
+        if (!e.matches || e.matches(p)) {
+          firstIdx = i;
+          break;
+        }
+      }
+      let staticEntry: StaticEntry | undefined;
+      if (
+        !customFinish &&
+        canFastStaticTerminal &&
+        !draftPossible &&
+        (ctx.request.method === "GET" || ctx.request.method === "HEAD") &&
+        !(mcpOn && p === mcpPath) &&
+        !(p.charCodeAt(1) === 95 && p.startsWith("/_optz/"))
+      ) {
+        const sf = staticFast.get(p);
+        if (sf && !isStale(p, sf.route)) staticEntry = sf.entry;
+      }
+      if (firstIdx === -1) {
+        if (staticEntry) return Promise.resolve(send(staticEntry, ctx.request));
+        return customFinish ? finish() : route(ctx, s);
+      }
+      const tracked = canCacheResponses && !staticEntry ? trackRequest(ctx.request, s) : ctx.request;
+      let policyUrl: URL | undefined;
+      const mctx: MiddlewareContext = {
+        request: tracked,
+        get url() { return policyUrl ??= new URL(ctx.url); },
+        locals: ctx.locals,
+      };
+      const step = (i: number): Promise<Response> => {
+        while (i < len) {
+          const e = mwEntries[i++];
+          if (!e.matches || e.matches(p)) {
+            const out = e.mw(mctx, () => step(i));
+            return out instanceof Promise ? out : Promise.resolve(out);
+          }
+        }
+        if (staticEntry) return Promise.resolve(send(staticEntry, ctx.request));
+        return customFinish ? finish() : route(ctx, s);
+      };
+      return step(firstIdx);
+    }
+
+    const terminal = finish ?? (() => route(ctx, s));
     const urls = policyUrls(ctx.url);
-    const chain = middleware.flatMap((mw) => {
-      const scoped = scopedMiddleware.get(mw);
-      // Global response middleware runs once, on the resolved route. Scoped policies run for
-      // each matching identity, so an alias cannot remove the source OR destination policy.
-      return scoped ? urls.filter((u) => scoped.matches(u.pathname)).map((url) => ({ mw: scoped.run, url })) : [{ mw, url: urls[urls.length - 1] }];
-    });
+    const chain: Array<{ mw: Middleware; url: URL }> = [];
+    const lastUrl = urls[urls.length - 1];
+    for (let j = 0; j < mwEntries.length; j++) {
+      const e = mwEntries[j];
+      if (e.matches) {
+        for (let k = 0; k < urls.length; k++) {
+          if (e.matches(urls[k].pathname)) chain.push({ mw: e.mw, url: urls[k] });
+        }
+      } else {
+        chain.push({ mw: e.mw, url: lastUrl });
+      }
+    }
     const next = (i: number): Promise<Response> => {
       const step = chain[i];
-      if (!step) return finish();
-      return als.run(s, () => Promise.resolve(step.mw({ ...ctx, request: trackRequest(ctx.request, s, step.url.href), url: step.url }, () => next(i + 1))));
+      if (!step) return terminal();
+      return Promise.resolve(
+        step.mw({ request: trackRequest(ctx.request, s, step.url.href, canCacheResponses), url: step.url, locals: ctx.locals }, () => next(i + 1)),
+      );
     };
     return next(0);
   };
 
-  async function fetch(req: Request, plat?: RequestPlatform): Promise<Response> {
+  async function fetchSlow(req: Request, plat: RequestPlatform | undefined, p: string): Promise<Response> {
     const url = new URL(req.url);
-    const p = url.pathname;
-    // Hashed assets: no middleware, straight from memory.
-    if (p.startsWith("/assets/")) {
-      const f = files.get(p);
-      return f ? send(f, req) : new Response("Not found", { status: 404 });
-    }
     // Proxy prefixes that skip middleware go straight out; the others are proxied by route().
-    const px = proxies.length ? proxyFor(p) : undefined;
-    if (px?.rule.bypassMiddleware) return proxy(req, url, px);
+    if (hasProxies) {
+      const px = proxyFor(p);
+      if (px?.rule.bypassMiddleware) return proxy(req, url, px);
+    }
     const ctx: MiddlewareContext = { request: req, url, locals: {} as Locals };
     const t0 = F.requestLog ? performance.now() : 0;
     try {
-      let res = await run(ctx, appStore({ request: req, url, locals: ctx.locals, draft: false, env: plat?.env, waitUntil: plat?.waitUntil }), 0);
-      if (req.headers.has("cookie") || req.headers.has("authorization")) res = privateResponse(res);
-      const nonce = streamed.has(ctx) ? res.headers.get(NONCE) : null;
-      if (nonce) {
-        res.headers.delete(NONCE);
-        withNonce(res, nonce);
+      const store = appStore({ request: req, url, locals: ctx.locals, draft: false, env: plat?.env, waitUntil: plat?.waitUntil });
+      let res = await inStore(store, () => run(ctx, store));
+      res = credentialResponse(res, req.headers);
+      if (anyStreamed && streamed.has(ctx)) {
+        const nonce = res.headers.get(NONCE);
+        if (nonce) {
+          res.headers.delete(NONCE);
+          withNonce(res, nonce);
+        }
       }
-      if (headerRules.length) {
-        for (const r of headerRules) {
+      if (hasHeaderRules) {
+        for (let i = 0; i < headerRules.length; i++) {
+          const r = headerRules[i];
           if (!matchSegments(r.segments, p)) continue;
-          for (const [k, v] of Object.entries(r.headers)) res.headers.set(k, v);
+          const entries = r.entries;
+          for (let j = 0; j < entries.length; j++) res.headers.set(entries[j][0], entries[j][1]);
         }
       }
       if (F.requestLog) console.log(`${req.method} ${p} ${res.status} ${(performance.now() - t0).toFixed(1)}ms`);
       return res;
     } catch (e) {
-      console.error(`optz: ${req.method} ${p}:`, e);
-      const msg = dev ? `<pre>${String((e as Error)?.stack ?? e).replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`)}</pre>` : "<h1>Internal server error</h1>";
-      return new Response(`<!doctype html><meta charset="utf-8"><title>Error</title>${msg}`, { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } });
+      return errorResponse(req, p, e);
     }
   }
 
-  return { fetch, cache };
+  function fetchSync(req: Request, plat?: RequestPlatform): Response | Promise<Response> {
+    const rawUrl = req.url;
+    const start = rawUrl.indexOf("/", rawUrl.indexOf("://") + 3);
+    const end = pathEnd(rawUrl, start);
+    const path = start === -1 ? "/" : rawUrl.slice(start, end);
+    const method = req.method;
+    const isHead = method === "HEAD";
+    if (path.startsWith("/assets/")) {
+      const entry = files.get(path);
+      return entry ? sendFast(entry, req.headers, isHead) : new Response("Not found", { status: 404 });
+    }
+
+    if (!canFastMw || draftPossible || plat || (method !== "GET" && !isHead)
+      || (path.length > 1 && path.endsWith("/")) || path.startsWith("/_optz/")
+      || (mcpOn && path === mcpPath) || hasDynamicGetMw(path)) {
+      return fetchSlow(req, plat, path);
+    }
+
+    const headers = req.headers;
+    const staticRoute = staticFast.get(path);
+    if (staticRoute) {
+      if (isStale(path, staticRoute.route)) return fetchSlow(req, plat, path);
+      return sendPublicEntry(staticRoute.foldedEntry, headers, isHead);
+    }
+
+    if (cache) {
+      const fragment = rawUrl.indexOf("#", end);
+      const pathAndSearch = start === -1 ? "/" : rawUrl.slice(start, fragment === -1 ? rawUrl.length : fragment);
+      const hit = cache.tryHit(req, pathAndSearch, headers);
+      if (hit) return setFoldedHeaders(hit);
+    }
+
+    const match = matchPage(path);
+    if (!match) {
+      const entry = files.get(path);
+      if (entry && !path.endsWith(".html")) return sendPublicEntry(withFolded(entry), headers, isHead);
+      if (path === "/api" || path.startsWith("/api/")) {
+        return credentialResponse(setFoldedHeaders(jsonRes({ error: "Not found" }, 404)), headers);
+      }
+      const notFound = files.get("/404.html");
+      if (notFound) return sendPublicEntry(withFolded(notFound), headers, isHead, 404);
+    } else if (match.route.kind === "page") {
+      const shell = match.route.render === "client" && match.route.shell && files.get(match.route.shell);
+      if (shell) return sendPublicEntry(withFolded(shell), headers, isHead);
+    } else if (F.api && !match.route.prerendered) {
+      const mod = modules.getSync<Record<string, unknown> & ApiModule>(match.route.file);
+      const handler = mod?.[method] ?? (isHead ? mod?.GET : undefined);
+      if (typeof handler === "function" && !(mod?.cache ?? config.cache.default)) {
+        const locals = {} as Locals;
+        let url: URL | undefined;
+        const context: ApiContext = { request: req, params: match.params, locals, get url() { return url ??= new URL(rawUrl); } };
+        const store: RequestStore = {
+          services, request: req, locals, draft: false, revalidated: false,
+          get url() { return context.url; },
+        };
+        const finalize = (res: Response) => credentialResponse(hasFoldedHeaders ? setFoldedHeaders(new Response(res.body, res)) : res, headers);
+        try {
+          const out = inStoreSync(store, () => callApi(handler as ApiHandler, context));
+          return out instanceof Response ? finalize(out) : out.then(finalize).catch((error) => errorResponse(req, path, error));
+        } catch (error) {
+          return errorResponse(req, path, error);
+        }
+      }
+    }
+    return fetchSlow(req, plat, path);
+  }
+
+  async function fetch(req: Request, plat?: RequestPlatform): Promise<Response> {
+    return fetchSync(req, plat);
+  }
+
+  return {
+    fetch,
+    fetchSync,
+    nativeRoutes,
+    applyRevalidation: applyChange,
+    setRevalidationListener: (fn) => { revalidationListener = fn; },
+    cache,
+  };
 }

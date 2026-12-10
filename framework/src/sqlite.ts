@@ -10,7 +10,7 @@ export function openDatabase(path: string) {
   const created = path !== ":memory:" && !existsSync(path);
   const db = new Database(path, { create: true, strict: true });
   if (created) chmodSync(path, 0o600);
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
   return db;
 }
 export function migrate(db: Database, migrations: readonly { id: number; sql: string }[]) {

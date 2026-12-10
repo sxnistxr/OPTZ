@@ -2,7 +2,7 @@ import { readFileSnapshot } from "./file-io";
 // /llms.txt and /llms-full.txt (llmstxt.org): what a language model should read about the site,
 // written at build time from the pre-rendered pages, like sitemap.xml is for search engines.
 //   app/llms.ts   export default (pages) => string    replaces the generated /llms.txt
-import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { sitePages, type McpPage } from "./mcp";
 import type { ResolvedConfig } from "./types";
@@ -23,7 +23,9 @@ export function llmsTxt(pages: McpPage[], opts: { title?: string; description?: 
   const sections = new Map<string, McpPage[]>();
   for (const p of pages) {
     const s = sectionOf(p.path);
-    sections.set(s, [...(sections.get(s) ?? []), p]);
+    const list = sections.get(s);
+    if (list) list.push(p);
+    else sections.set(s, [p]);
   }
   // Single pages first, then sections in path order.
   const names = [...sections.keys()].sort((a, b) => (a === "Pages" ? -1 : b === "Pages" ? 1 : a.localeCompare(b)));
@@ -44,10 +46,12 @@ export function llmsFullTxt(pages: McpPage[], base?: string): string {
 function builtPages(staticDir: string, exclude: string[]): McpPage[] {
   const files: Array<[string, Uint8Array]> = [];
   const walk = (d: string) => {
-    for (const e of readdirSync(d)) {
-      const f = join(d, e);
-      if (statSync(f).isDirectory()) walk(f);
-      else if (e === "index.html") files.push(["/" + relative(staticDir, f).split("\\").join("/"), readFileSnapshot(f).body]);
+    const entries = readdirSync(d, { withFileTypes: true });
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const f = join(d, e.name);
+      if (e.isDirectory()) walk(f);
+      else if (e.name === "index.html") files.push(["/" + relative(staticDir, f).split("\\").join("/"), readFileSnapshot(f).body]);
     }
   };
   if (existsSync(staticDir)) walk(staticDir);

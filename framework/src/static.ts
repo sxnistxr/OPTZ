@@ -43,9 +43,12 @@ export const typeOf = (path: string) =>
 export const cacheFor = (url: string) =>
   url.startsWith("/assets/") ? "public, max-age=31536000, immutable" : /\.(html|json)$/.test(url) || url.startsWith("/_optz/api/") ? "no-cache" : "public, max-age=3600";
 
+const encoder = new TextEncoder();
+const IS_BUN = typeof Bun !== "undefined";
+
 /** 64-bit FNV-1a, base36: a fast, portable ETag hash. */
 export function fnv(data: Uint8Array | string): string {
-  const b = typeof data === "string" ? new TextEncoder().encode(data) : data;
+  const b = typeof data === "string" ? encoder.encode(data) : data;
   let h1 = 0x811c9dc5,
     h2 = 0x050c5d1f;
   for (let i = 0; i < b.length; i++) {
@@ -54,8 +57,6 @@ export function fnv(data: Uint8Array | string): string {
   }
   return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
 }
-
-const heads = new WeakMap<StaticEntry, Record<string, Record<string, string>>>();
 
 /** Keep application headers when freezing an API response, but rebuild its transport headers. */
 export function prerenderHeaders(headers: Headers): Record<string, string> {
@@ -71,31 +72,80 @@ export function prerenderHeaders(headers: Headers): Record<string, string> {
   return out;
 }
 
-/** Headers per encoding, built once per entry (Response copies them, so sharing is safe). */
-function headsOf(e: StaticEntry) {
-  let h = heads.get(e);
-  if (!h) {
-    const base: Record<string, string> = { "content-type": e.type, "cache-control": e.cache, etag: e.etag, vary: "Accept-Encoding" };
-    for (const [name, value] of Object.entries(e.headers ?? {})) base[name.toLowerCase()] = value;
-    h = { raw: base, br: { ...base, "content-encoding": "br" }, gzip: { ...base, "content-encoding": "gzip" } };
-    heads.set(e, h);
-  }
-  return h;
+interface Representation {
+  body: Uint8Array;
+  headers: Headers;
+  ok?: Response;
+  missing?: Response;
 }
 
-export function send(e: StaticEntry, req: Request, status = 200, extra?: Record<string, string>): Response {
-  const h = headsOf(e);
-  const encoding = selectEncoding(req.headers.get("accept-encoding"), !!e.br, !!e.gz);
-  if (!encoding) return new Response("No acceptable content encoding", { status: 406, headers: { Vary: "Accept-Encoding" } });
-  if (status === 200 && req.headers.get("if-none-match") === e.etag) return new Response(null, { status: 304, headers: extra ? { ...h.raw, ...extra } : h.raw });
-  let body = e.body;
-  let head = h.raw;
-  if (e.br && encoding === "br") {
-    body = e.br;
-    head = h.br;
-  } else if (e.gz && encoding === "gzip") {
-    body = e.gz;
-    head = h.gzip;
+interface PreparedStatic {
+  cache: string;
+  type: string;
+  etag: string;
+  sourceHeaders?: Record<string, string>;
+  identity: Representation;
+  br?: Representation;
+  gzip?: Representation;
+  notModified?: Response;
+}
+
+const prepared = new WeakMap<StaticEntry, PreparedStatic>();
+
+function prepare(entry: StaticEntry): PreparedStatic {
+  const current = prepared.get(entry);
+  if (current && current.cache === entry.cache && current.type === entry.type && current.etag === entry.etag
+    && current.sourceHeaders === entry.headers && current.identity.body === entry.body
+    && current.br?.body === entry.br && current.gzip?.body === entry.gz) return current;
+
+  const headers = new Headers({ "Content-Type": entry.type, "Cache-Control": entry.cache, ETag: entry.etag, Vary: "Accept-Encoding" });
+  for (const [name, value] of Object.entries(entry.headers ?? {})) headers.set(name, value);
+  const vary = headers.get("vary")?.toLowerCase().split(",").map((name) => name.trim());
+  if (!vary?.includes("accept-encoding") && !vary?.includes("*")) headers.append("Vary", "Accept-Encoding");
+  const compressed = (body: Uint8Array | undefined, encoding: string): Representation | undefined => {
+    if (!body) return;
+    const encoded = new Headers(headers);
+    encoded.set("Content-Encoding", encoding);
+    return { body, headers: encoded };
+  };
+  const next = {
+    cache: entry.cache, type: entry.type, etag: entry.etag, sourceHeaders: entry.headers,
+    identity: { body: entry.body, headers },
+    br: compressed(entry.br, "br"),
+    gzip: compressed(entry.gz, "gzip"),
+  };
+  prepared.set(entry, next);
+  return next;
+}
+
+const NOT_ACCEPTABLE_HEADERS = new Headers({ Vary: "Accept-Encoding" });
+
+/** Serve a built representation using already-read request headers. */
+export function sendFast(entry: StaticEntry, reqHeaders: Headers, isHead: boolean, status = 200, extra?: Record<string, string>): Response {
+  const encoding = selectEncoding(reqHeaders.get("accept-encoding"), !!entry.br, !!entry.gz);
+  if (!encoding) return new Response(isHead ? null : "No acceptable content encoding", { status: 406, headers: NOT_ACCEPTABLE_HEADERS });
+
+  const snapshot = prepare(entry);
+  const notModified = status === 200 && reqHeaders.get("if-none-match") === entry.etag;
+  const representation = notModified ? snapshot.identity : snapshot[encoding]!;
+  if (extra) {
+    const headers = new Headers(representation.headers);
+    for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+    const body = (isHead || notModified) ? null : representation.body as BodyInit;
+    return new Response(body, { status: notModified ? 304 : status, headers });
   }
-  return new Response(req.method === "HEAD" ? null : body as BodyInit, { status, headers: extra ? { ...head, ...extra } : head });
+  if (notModified) return (snapshot.notModified ??= new Response(null, { status: 304, headers: representation.headers })).clone();
+  if (isHead) return new Response(null, { status, headers: representation.headers });
+
+  const init = { status, headers: representation.headers };
+  const body = representation.body as BodyInit;
+  if (IS_BUN) {
+    if (status === 200) return (representation.ok ??= new Response(body, init)).clone();
+    if (status === 404) return (representation.missing ??= new Response(body, init)).clone();
+  }
+  return new Response(body, init);
+}
+
+export function send(entry: StaticEntry, req: Request, status = 200, extra?: Record<string, string>): Response {
+  return sendFast(entry, req.headers, req.method === "HEAD", status, extra);
 }
