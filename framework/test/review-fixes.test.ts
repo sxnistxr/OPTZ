@@ -94,3 +94,33 @@ test("nginx upstreams follow the server's platform, not the machine generating t
     if (savedPort !== undefined) process.env.PORT = savedPort;
   }
 });
+
+test("a visitor who disconnects mid-render never leaves a half-rendered page in the shared cache", async () => {
+  const { Suspense, createElement, use } = await import("react");
+  let release!: () => void;
+  const slow = new Promise<string>((resolve) => { release = () => resolve("loaded"); });
+  const Slow = () => createElement("p", null, use(slow));
+  const page = { pattern: "/slow", segments: compilePattern("/slow"), file: "slow.tsx", kind: "page" as const, render: "dynamic" as const, hasLoader: false, layouts: [], preload: [] };
+  const app = await createApp({
+    manifest: { ...manifest(), routes: [page] }, config: resolveConfig({}), middleware: [], files: new Map(),
+    platform: { load: async () => ({
+      cache: { maxAge: 60 },
+      default: () => createElement(Suspense, { fallback: createElement("p", null, "loading") }, createElement(Slow)),
+    }) },
+  });
+
+  // The first visitor leaves while the Suspense boundary is still pending.
+  const visitor = new AbortController();
+  const first = app.fetch(request("/slow", { signal: visitor.signal }));
+  await Bun.sleep(10);
+  visitor.abort();
+  await Bun.sleep(10);
+  release();
+  await first.catch(() => {});
+
+  // The next visitor gets the cached page, and it must be the complete one.
+  const second = await app.fetch(request("/slow"));
+  const html = await second.text();
+  expect(html).toContain("loaded");
+  expect(html).not.toContain("loading");
+});
