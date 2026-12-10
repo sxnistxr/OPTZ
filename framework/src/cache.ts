@@ -153,7 +153,9 @@ export class ResponseCache {
       if (elapsed < hit.maxAgeMs + hit.swrMs) {
         this.touch(lookupKey, hit);
         this.stats.stale++;
-        const pendingKey = coldKey(req, base);
+        // One background refresh per stored entry: clients that share this entry share its refresh,
+        // whatever other request headers they send.
+        const pendingKey = "\0swr\0" + lookupKey;
         if (!this.inflight.has(pendingKey)) this.fill(req, key, base, pendingKey, rc, produce);
         return respond(hit, req, headers, elapsed);
       }

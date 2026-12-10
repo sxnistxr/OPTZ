@@ -75,7 +75,11 @@ async function fontsFor(root: string, mod: OgModule): Promise<SatoriFont[]> {
 
 /** Rasterize an image producer at its exported size, or the shared default dimensions. */
 export async function renderOg(root: string, mod: OgModule, props: Record<string, unknown>): Promise<Uint8Array> {
-  const [{ default: satori }, { Resvg }] = await (ogDeps ??= Promise.all([import("satori"), import("@resvg/resvg-js")]));
+  const [{ default: satori }, { Resvg }] = await (ogDeps ??= Promise.all([import("satori"), import("@resvg/resvg-js")]).catch((error) => {
+    // A failed load (e.g. a native binding hiccup) is retried by the next image request.
+    ogDeps = undefined;
+    throw error;
+  }));
   const size = mod.size ?? DEFAULT_OG_SIZE;
   const svg = await satori(mod.default(props as never) as never, { ...size, fonts: await fontsFor(root, mod) });
   return new Uint8Array(new Resvg(svg, { fitTo: { mode: "width", value: size.width } }).render().asPng());

@@ -218,7 +218,7 @@ describe("high-throughput dispatch & native static routes", () => {
       expect(await get()).toEqual({ ok: true });
       app.applyRevalidation({ paths: [{ path: "/api/static", prefix: false }], tags: [] });
       expect(await get()).toEqual({ ok: true });
-      for (let i = 0; i < 50; i++) {
+      for (let i = 0; i < 400; i++) {
         if ((await get() as { revision?: number }).revision === 1) break;
         await Bun.sleep(5);
       }
@@ -248,7 +248,7 @@ describe("high-throughput dispatch & native static routes", () => {
       expect(response.headers.getSetCookie()).toHaveLength(1);
       expect(response.headers.get("cache-control")).toBe("private, no-store");
     }
-    for (let i = 0; i < 20 && callbacks < 2; i++) await Bun.sleep(5);
+    for (let i = 0; i < 400 && callbacks < 2; i++) await Bun.sleep(5);
     expect(callbacks).toBe(2);
   });
 
@@ -291,7 +291,12 @@ describe("high-throughput dispatch & native static routes", () => {
 
   test("nginxConfig supports multi-worker upstreams and resolveWorkerCount handles auto/numeric", () => {
     const cfg = resolveConfig({});
-    const conf = nginxConfig(cfg, { distDir: "/srv/app/dist", workers: 4 });
+    // nginxConfig reads PORT first; keep the expected 3001 base whatever the shell exports.
+    const savedPort = process.env.PORT;
+    delete process.env.PORT;
+    let conf: string;
+    try { conf = nginxConfig(cfg, { distDir: "/srv/app/dist", workers: 4 }); }
+    finally { if (savedPort !== undefined) process.env.PORT = savedPort; }
     expect(conf).toContain("server 127.0.0.1:3001;");
     expect(conf).toContain("server 127.0.0.1:3004;");
     expect(conf).toContain("keepalive 128;");

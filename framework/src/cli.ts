@@ -133,7 +133,8 @@ switch (cmd) {
         serverName: flagValue(args, "server-name"),
         hasMiddleware,
         upstreamCaFile: flagValue(args, "upstream-ca"),
-        workers: rawWorkers ? Number(rawWorkers) : undefined,
+        // "auto" means every core, as for `optz start --workers auto`.
+        workers: rawWorkers ? (await import("./workers")).resolveWorkerCount(rawWorkers) : undefined,
       }),
     );
     break;

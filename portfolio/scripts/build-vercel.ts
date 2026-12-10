@@ -182,7 +182,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { pipeline } from "node:stream/promises";
-import { readBody } from ${codeLiteral(join(frameworkSrc, "body.ts"))};
+import { BodyLimitError, BodyTimeoutError, readBody } from ${codeLiteral(join(frameworkSrc, "body.ts"))};
 import { createApp, middlewareFrom } from ${codeLiteral(join(frameworkSrc, "handler.ts"))};
 import { cacheFor, fnv, typeOf, type StaticEntry } from ${codeLiteral(join(frameworkSrc, "static.ts"))};
 import { resolveConfig } from ${codeLiteral(join(frameworkSrc, "types.ts"))};
@@ -253,7 +253,7 @@ async function getApp() {
 
 async function boundedBody(req: IncomingMessage): Promise<Uint8Array> {
   const limit = config.server.maxRequestBodySize;
-  if (Number(req.headers["content-length"] ?? 0) > limit) throw new Error("Request body too large");
+  if (Number(req.headers["content-length"] ?? 0) > limit) throw new BodyLimitError("request body too large");
   const iterator = req.iterator({ destroyOnReturn: false });
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -291,9 +291,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let body: Uint8Array | undefined;
     if (method !== "GET" && method !== "HEAD") {
       try { body = await boundedBody(req); }
-      catch {
+      catch (error) {
         req.resume();
-        res.writeHead(413).end("Request body too large or timed out");
+        // 408 for a slow upload, 413 for an oversized one, 400 when the client broke off mid-body.
+        if (error instanceof BodyTimeoutError) res.writeHead(408).end("Request body timed out");
+        else if (error instanceof BodyLimitError) res.writeHead(413).end("Request body too large");
+        else res.writeHead(400).end("Request body could not be read");
         return;
       }
     }
@@ -395,7 +398,8 @@ const vercelConfig = {
   routes: [
     // Strip trailing slashes (except root `/`) to match `optz`'s canonical URLs.
     {
-      src: "^/(.+)/$",
+      // Non-empty segments only, so "//evil.com/" never becomes a protocol-relative redirect.
+      src: "^/((?:[^/]+/)*[^/]+)/$",
       headers: { Location: "/$1" },
       status: 308,
     },

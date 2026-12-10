@@ -1,12 +1,14 @@
 /** Enforce byte and time budgets while consuming request streams, before allocating a body. */
 export class BodyLimitError extends Error {}
+/** The body didn't arrive within the time budget (a BodyLimitError, so existing catches still match). */
+export class BodyTimeoutError extends BodyLimitError {}
 const EMPTY = new Uint8Array(0);
 export async function readBody(body: ReadableStream<Uint8Array> | null, max: number, timeoutMs = 30_000): Promise<Uint8Array> {
   if (!body) return EMPTY;
   const reader = body.getReader();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { reject(new BodyLimitError("body read timed out")); void reader.cancel().catch(() => {}); }, timeoutMs);
+    timer = setTimeout(() => { reject(new BodyTimeoutError("body read timed out")); void reader.cancel().catch(() => {}); }, timeoutMs);
   });
   const chunks: Uint8Array[] = [];
   let size = 0;

@@ -516,7 +516,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
     }
   }
 
-  /** POST /_optz/revalidate from a peer: a signed change, applied here only. */
+  /** POST /_optz/revalidate from a peer: a signed change, applied here and in this host's sibling
+   *  workers (through the supervisor), but not sent on to the peers again. */
   async function receiveRevalidation(req: Request): Promise<Response> {
     if (req.method !== "POST" || !rvKey) return jsonRes({ error: "not found" }, 404);
     const sig = req.headers.get("x-optz-signature") ?? "";
@@ -536,7 +537,9 @@ export async function createApp({ manifest, config, files, platform, middleware 
     if (typeof msg.at !== "number" || Math.abs(Date.now() - msg.at) > 60_000 || !msg.change) return jsonRes({ error: "stale or malformed" }, 400);
     const paths = (msg.change.paths ?? []).filter((p) => typeof p?.path === "string" && p.path.startsWith("/"));
     const tags = (msg.change.tags ?? []).filter((t) => typeof t === "string");
-    applyChange({ paths: paths.map((p) => ({ path: p.path, prefix: !!p.prefix })), tags });
+    const change: RevalidationChange = { paths: paths.map((p) => ({ path: p.path, prefix: !!p.prefix })), tags };
+    applyChange(change);
+    revalidationListener?.(change);
     return jsonRes({ ok: true });
   }
 
@@ -1036,7 +1039,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
       const px = proxyFor(p);
       if (px) return proxy(req, url, px);
     }
-    if (p.length > 1 && p.charCodeAt(p.length - 1) === 47) return new Response(null, { status: 308, headers: { Location: p.replace(/\/+$/, "") + url.search } });
+    // Leading slashes collapse to one, so "//evil.com/" redirects to "/evil.com", never to another host.
+    if (p.length > 1 && p.charCodeAt(p.length - 1) === 47) return new Response(null, { status: 308, headers: { Location: "/" + p.replace(/^\/+/, "").replace(/\/+$/, "") + url.search } });
     // The request store is complete before any branch runs: draft and locale are the same for
     // pages, their data, actions and API routes.
     s.draft = draftPossible ? await isDraft(req) : false;
@@ -1172,7 +1176,9 @@ export async function createApp({ manifest, config, files, platform, middleware 
 
       const tracked = isGetHead && cache && rc ? trackRequest(req, s) : req;
       const produce = () => Promise.resolve(callApi(handler, { request: tracked, url, locals: ctx.locals, params: m.params }, rc));
-      return isGetHead && cache && rc ? withCache(ctx, rc, produce) : produce();
+      // Every GET/HEAD goes through withCache, even with no response cache: it keeps responses built
+      // from middleware locals private, so a CDN never shares one visitor's API answer.
+      return isGetHead ? withCache(ctx, rc, produce) : produce();
     }
     if (!isGetHead) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 

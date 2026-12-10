@@ -8,6 +8,7 @@
 //                    X-Forwarded-* never get through)
 // With a server name (opts.serverName, else site.url's host), requests for any other Host are
 // refused: the app only ever sees its own name.
+import { availableParallelism } from "node:os";
 import type { ResolvedConfig } from "./types";
 
 export interface NginxOptions {
@@ -177,7 +178,10 @@ ${site}}`
     server_name ${host};
 
 ${site}}`;
-  const rawWorkers = opts.workers ?? (process.platform !== "linux" && typeof config.server.workers === "number" ? config.server.workers : 1);
+  // Without --workers, assume the server runs on this platform: Linux workers share one port
+  // (SO_REUSEPORT); elsewhere they listen on port..port+N-1, "auto" meaning one per core.
+  const configured = config.server.workers === "auto" ? availableParallelism() : config.server.workers;
+  const rawWorkers = opts.workers ?? (process.platform !== "linux" && typeof configured === "number" ? configured : 1);
   const workerCount = Number.isFinite(rawWorkers) && rawWorkers >= 1 ? Math.floor(rawWorkers) : 1;
   if (!Number.isInteger(port) || port < 1 || port + workerCount - 1 > 65535) throw new RangeError("optz: invalid nginx upstream ports");
   const appServers = Array.from({ length: workerCount }, (_, i) => `    server 127.0.0.1:${port + i};`).join("\n");

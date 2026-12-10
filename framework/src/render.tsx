@@ -409,8 +409,10 @@ ${preloadStr}${scriptsInHead}
   let body: string;
   let thrown: Extract<Loaded, { kind: "redirect" | "notFound" }> | null = null;
   try {
+    // No client abort signal here: this document can be stored in the response cache and shared
+    // with other visitors (and with SWR refreshes), so one visitor leaving must not publish a page
+    // whose pending Suspense boundaries were aborted into fallbacks.
     const stream = await renderToReadableStream(tree, {
-      signal: input.ctx.request?.signal,
       onError(e) {
         const c = control(e);
         if (c) thrown ??= c;
