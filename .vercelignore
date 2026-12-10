@@ -1,0 +1,13 @@
+node_modules
+.git
+.vercel
+.claude
+.codex
+.data
+submissions
+portfolio/dist
+portfolio/.optz
+portfolio/engine/target
+graphify-out
+framework/.tmp
+__pycache__

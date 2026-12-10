@@ -9,8 +9,31 @@ export type Segment =
   /** [[...name]]: zero or more segments (last only) */
   | { kind: "optional"; name: string };
 
+const EMPTY_PARTS: readonly string[] = [];
+
+/** Splits a pathname into non-empty segments in a single pass without intermediate filter arrays. */
+export function splitPath(pathname: string): readonly string[] {
+  const len = pathname.length;
+  if (len === 0 || (len === 1 && pathname.charCodeAt(0) === 47)) return EMPTY_PARTS;
+  const parts: string[] = [];
+  let i = 0;
+  while (i < len) {
+    while (i < len && pathname.charCodeAt(i) === 47) i++;
+    if (i >= len) break;
+    const next = pathname.indexOf("/", i);
+    if (next === -1) {
+      parts.push(pathname.slice(i));
+      break;
+    }
+    parts.push(pathname.slice(i, next));
+    i = next + 1;
+  }
+  return parts;
+}
+
 /** decodeURIComponent that answers null for malformed input ("%", "%zz") instead of throwing. */
 export function safeDecode(s: string): string | null {
+  if (s.indexOf("%") === -1) return s;
   try {
     return decodeURIComponent(s);
   } catch {
@@ -18,35 +41,52 @@ export function safeDecode(s: string): string | null {
   }
 }
 
-/** Matches a pathname against segments. Returns params or null (also for malformed escapes). */
-export function matchSegments(segments: Segment[], pathname: string): Params | null {
-  const parts = pathname.split("/").filter(Boolean);
-  const params: Params = {};
-  for (let i = 0; i < segments.length; i++) {
+/** Matches pre-split path segments against route segments without re-splitting. */
+export function matchParts(segments: Segment[], parts: readonly string[]): Params | null {
+  const segLen = segments.length;
+  const partLen = parts.length;
+  let params: Params | null = null;
+  for (let i = 0; i < segLen; i++) {
     const s = segments[i];
-    if (s.kind === "rest" || s.kind === "optional") {
-      if (i >= parts.length) return s.kind === "optional" ? params : null;
-      const decoded = parts.slice(i).map(safeDecode);
-      if (decoded.includes(null)) return null;
-      params[s.name] = decoded.join("/");
+    if (s.kind === "static") {
+      if (i >= partLen || parts[i] !== s.value) return null;
+    } else if (s.kind === "param") {
+      if (i >= partLen) return null;
+      const v = safeDecode(parts[i]);
+      if (v === null) return null;
+      (params ??= {})[s.name] = v;
+    } else {
+      // rest or optional
+      if (i >= partLen) return s.kind === "optional" ? (params ?? {}) : null;
+      if (i === partLen - 1) {
+        const v = safeDecode(parts[i]);
+        if (v === null) return null;
+        (params ??= {})[s.name] = v;
+        return params;
+      }
+      let joined = "";
+      for (let j = i; j < partLen; j++) {
+        const v = safeDecode(parts[j]);
+        if (v === null) return null;
+        joined = j === i ? v : joined + "/" + v;
+      }
+      (params ??= {})[s.name] = joined;
       return params;
     }
-    const p = parts[i];
-    if (p === undefined) return null;
-    if (s.kind === "static") {
-      if (p !== s.value) return null;
-    } else {
-      const v = safeDecode(p);
-      if (v === null) return null;
-      params[s.name] = v;
-    }
   }
-  return parts.length === segments.length ? params : null;
+  return partLen === segLen ? (params ?? {}) : null;
+}
+
+/** Matches a pathname against segments. Returns params or null (also for malformed escapes). */
+export function matchSegments(segments: Segment[], pathname: string): Params | null {
+  return matchParts(segments, splitPath(pathname));
 }
 
 export function matchRoute<R extends { segments: Segment[] }>(routes: R[], pathname: string): { route: R; params: Params } | null {
-  for (const route of routes) {
-    const params = matchSegments(route.segments, pathname);
+  const parts = splitPath(pathname);
+  for (let i = 0; i < routes.length; i++) {
+    const route = routes[i];
+    const params = matchParts(route.segments, parts);
     if (params) return { route, params };
   }
   return null;
@@ -69,7 +109,7 @@ export const dataPath = (pathname: string) => `/_optz/data${pathname === "/" ? "
 
 /** Does `pathname` start inside `scope` (a folder's URL)? Params match anything. */
 export function inScope(scope: Segment[], pathname: string): boolean {
-  const parts = pathname.split("/").filter(Boolean);
+  const parts = splitPath(pathname);
   for (let i = 0; i < scope.length; i++) {
     const s = scope[i];
     if (s.kind === "rest") return parts.length > i;

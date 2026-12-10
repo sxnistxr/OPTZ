@@ -17,24 +17,44 @@ export class PagePublication {
   }
 }
 
+const COMPLETE_PUBLICATION = new PagePublication(undefined, undefined, true);
+
 /** Shares project imports and owns optional producer readiness for each page publication. */
 export class PageModules {
   private readonly modules = new Map<string, Promise<unknown>>();
+  private readonly resolved = new Map<string, unknown>();
 
   constructor(private readonly importModule: (file: string) => Promise<unknown>, private readonly prerender = false) {}
+
+  /** Synchronous read for already-loaded modules (avoids async microtask overhead on hot paths). */
+  getSync<T>(file: string): T | undefined {
+    return this.resolved.get(file) as T | undefined;
+  }
 
   /** Reuse one import promise per project file across page and image requests. */
   load<T>(file: string): Promise<T> {
     let pending = this.modules.get(file);
-    if (!pending) this.modules.set(file, (pending = this.importModule(file)));
+    if (!pending) {
+      pending = this.importModule(file).then((mod) => {
+        if (this.modules.get(file) === pending) this.resolved.set(file, mod);
+        return mod;
+      });
+      this.modules.set(file, pending);
+    }
     return pending as Promise<T>;
   }
 
+  /** True if the page has no OG producer or its producer is already resolved. */
+  isProducerReady(file: string | undefined): boolean {
+    return !file || this.resolved.has(file);
+  }
+
   /** Resolve image metadata and publication eligibility from the same producer readiness. */
-  async publication(file: string | undefined, pathname: string): Promise<PagePublication> {
-    if (!file) return new PagePublication(undefined, undefined, true);
-    const producer = await this.optionalProducer(file);
-    return new PagePublication(ogPath(pathname), producer?.size, producer !== undefined);
+  publication(file: string | undefined, pathname: string): PagePublication | Promise<PagePublication> {
+    if (!file) return COMPLETE_PUBLICATION;
+    const ready = this.resolved.get(file) as OgModule | undefined;
+    if (ready !== undefined) return new PagePublication(ogPath(pathname), ready.size, true);
+    return this.optionalProducer(file).then((producer) => new PagePublication(ogPath(pathname), producer?.size, producer !== undefined));
   }
 
   /** Wait at most 100 ms live, await prerenders fully, and evict rejected imports for retry. */
@@ -44,7 +64,10 @@ export class PageModules {
       const pending = this.load<OgModule>(file);
       const optional = pending.catch(() => {
         // Evict only this rejection; a timed-out pending import stays shared.
-        if (this.modules.get(file) === pending) this.modules.delete(file);
+        if (this.modules.get(file) === pending) {
+          this.modules.delete(file);
+          this.resolved.delete(file);
+        }
         return undefined;
       });
       // Built metadata must match the generated image, regardless of import duration.

@@ -6,10 +6,12 @@ import { codeLiteral } from "./code-literal";
 //                           (/_optz/data/*.json, SPA mode), hashed assets (/assets/*),
 //                           public/ files, and .gz/.br next to every text file
 //   dist/manifest.json      routes, render modes, chunks and redirects, for `optz start`
-import { brotliCompressSync, constants as zc, gzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { brotliCompress, constants as zc, gzip } from "node:zlib";
+import { availableParallelism } from "node:os";
+import { promisify } from "node:util";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cp, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, relative } from "node:path";
 import type { BunPlugin } from "bun";
 import { writeTypes } from "./codegen";
 import { outDirFor, type Manifest, type ManifestRoute } from "./manifest";
@@ -31,16 +33,48 @@ export interface BuildOptions {
   exportOnly?: boolean;
 }
 
-
-const hash = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex").slice(0, 10);
+const gzipAsync = promisify(gzip);
+const brotliAsync = promisify(brotliCompress);
+const hash = (b: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(b).digest("hex").slice(0, 10);
 const rel = (root: string, f: string) => relative(root, f);
 
 function walk(dir: string): string[] {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).flatMap((e) => {
-    const f = join(dir, e);
-    return statSync(f).isDirectory() ? walk(f) : [f];
-  });
+  const out: string[] = [];
+  const visit = (d: string) => {
+    const entries = readdirSync(d, { withFileTypes: true });
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const f = join(d, e.name);
+      if (e.isDirectory() || (e.isSymbolicLink() && statSync(f).isDirectory())) visit(f);
+      else out.push(f);
+    }
+  };
+  visit(dir);
+  return out;
+}
+
+/** Let active writes finish before reporting a failed build. */
+async function settle<T extends readonly unknown[]>(...tasks: T): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(tasks);
+  return results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  }) as { [K in keyof T]: Awaited<T[K]> };
+}
+
+async function runPool<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed = false;
+  const work = async () => {
+    try {
+      while (!failed && next < items.length) await fn(items[next++]);
+    } catch (error) {
+      failed = true;
+      throw error;
+    }
+  };
+  await settle(...Array.from({ length: Math.min(concurrency, items.length) }, work));
 }
 
 /** Removes server-only exports (loader, paths) from route files in SPA browser bundles, and
@@ -93,14 +127,18 @@ function preactAlias(root: string): BunPlugin {
 
 const TEXT = /\.(html|js|mjs|css|json|svg|txt|xml|map)$/;
 
-function precompress(dir: string) {
-  for (const f of walk(dir)) {
-    if (!TEXT.test(f)) continue;
-    const buf = readFileSync(f);
-    if (buf.length < 512) continue;
-    writeFileSync(`${f}.gz`, gzipSync(buf, { level: 9 }));
-    writeFileSync(`${f}.br`, brotliCompressSync(buf, { params: { [zc.BROTLI_PARAM_QUALITY]: 11, [zc.BROTLI_PARAM_SIZE_HINT]: buf.length } }));
-  }
+async function precompress(dir: string) {
+  const files = walk(dir).filter((f) => TEXT.test(f));
+  if (files.length === 0) return;
+  const concurrency = Math.max(4, Math.min(16, availableParallelism()));
+  await runPool(files, concurrency, async (f) => {
+    const buf = await readFile(f);
+    if (buf.length < 512) return;
+    await settle(
+      gzipAsync(buf, { level: 9 }).then((gz) => writeFile(`${f}.gz`, gz)),
+      brotliAsync(buf, { params: { [zc.BROTLI_PARAM_QUALITY]: 11, [zc.BROTLI_PARAM_SIZE_HINT]: buf.length } }).then((br) => writeFile(`${f}.br`, br)),
+    );
+  });
 }
 
 const FRAMEWORK_CSS =
@@ -125,22 +163,35 @@ export function resolvePeer(spec: string, root: string, what: string, install: s
   throw new Error(`optz: ${what} needs ${install.split(" ")[0]}. Install it: bun add -d ${install}`);
 }
 
-async function buildCss(root: string, config: ResolvedConfig, assetsDir: string, dev?: boolean, extra = ""): Promise<string[]> {
+async function compileTailwindCss(root: string, config: ResolvedConfig, assetsDir: string, dev?: boolean): Promise<Uint8Array | null> {
   const entry = join(root, config.css ?? "app/styles.css");
-  let css: Buffer | string = FRAMEWORK_CSS + extra;
-  if (existsSync(entry)) {
-    const cliPkg = resolvePeer("@tailwindcss/cli/package.json", root, `${config.css ?? "app/styles.css"} (Tailwind CSS)`, "tailwindcss @tailwindcss/cli");
-    const pkg = JSON.parse(readFileSync(cliPkg, "utf8"));
-    const bin = join(dirname(cliPkg), typeof pkg.bin === "string" ? pkg.bin : (Object.values(pkg.bin)[0] as string));
-    const tmp = join(assetsDir, "styles.tmp.css");
-    const p = Bun.spawnSync([process.execPath, bin, "-i", entry, "-o", tmp, ...(dev ? [] : ["--minify"])], { cwd: root, stderr: "pipe" });
-    if (p.exitCode !== 0) throw new Error(`tailwind failed:\n${p.stderr.toString()}`);
-    appendFileSync(tmp, FRAMEWORK_CSS + extra);
-    css = readFileSync(tmp);
-    rmSync(tmp);
+  if (!existsSync(entry)) return null;
+  const cliPkg = resolvePeer("@tailwindcss/cli/package.json", root, `${config.css ?? "app/styles.css"} (Tailwind CSS)`, "tailwindcss @tailwindcss/cli");
+  const pkg = JSON.parse(readFileSync(cliPkg, "utf8"));
+  const bin = join(dirname(cliPkg), typeof pkg.bin === "string" ? pkg.bin : (Object.values(pkg.bin)[0] as string));
+  const tmp = join(assetsDir, "styles.tmp.css");
+  const p = Bun.spawn([process.execPath, bin, "-i", entry, "-o", tmp, ...(dev ? [] : ["--minify"])], { cwd: root, stderr: "pipe" });
+  const [exitCode, stderrText] = await Promise.all([p.exited, new Response(p.stderr).text()]);
+  if (exitCode !== 0) throw new Error(`tailwind failed:\n${stderrText}`);
+  const compiled = await readFile(tmp);
+  rmSync(tmp, { force: true });
+  return compiled;
+}
+
+async function emitCss(assetsDir: string, tailwindCss: Uint8Array | null, extra = ""): Promise<string[]> {
+  const suffix = FRAMEWORK_CSS + extra;
+  let css: Uint8Array | string;
+  if (tailwindCss) {
+    const suffixBytes = new TextEncoder().encode(suffix);
+    const merged = new Uint8Array(tailwindCss.byteLength + suffixBytes.byteLength);
+    merged.set(tailwindCss, 0);
+    merged.set(suffixBytes, tailwindCss.byteLength);
+    css = merged;
+  } else {
+    css = suffix;
   }
   const name = `styles-${hash(css)}.css`;
-  writeFileSync(join(assetsDir, name), css);
+  await writeFile(join(assetsDir, name), css);
   return [`/assets/${name}`];
 }
 
@@ -168,13 +219,6 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
   const all = sortRoutes([...pages, ...apis]);
   const actions = config.features.actions ? scanActions(root) : {};
   const mcpFiles = config.features.mcp ? scanMcp(root) : [];
-  // Load them now so a broken definition fails the build, not the first AI client.
-  let mcpCounts = { tools: 0, prompts: 0, resources: 0 };
-  if (mcpFiles.length) {
-    const { createMcpServer } = await import("./mcp");
-    const s = createMcpServer({ config, modules: await Promise.all(mcpFiles.map(async (file) => ({ file, mod: await import(join(root, file)) }))) });
-    mcpCounts = { tools: s.tools.size, prompts: s.prompts.size, resources: s.resources.length };
-  }
   if (!islandsMode && (table.slots.length || table.intercepts.length)) throw new Error("parallel and intercepting routes need client.mode \"islands\"");
   // Prerendered pages arrive by real navigation, which can't keep parallel slots or open an
   // intercepted route in place, so apps with either keep the HTML-swap navigation.
@@ -188,14 +232,40 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
     tags?: string[];
   }
   const modes = new Map<Route, Mode>();
-  const modeOf = async (r: Route): Promise<Mode> => {
-    const mod = (await import(r.file)) as PageModule;
-    if (typeof mod.default !== "function") throw new Error(`${rel(root, r.file)}: a page must export a default React component`);
-    return { render: mod.config?.render ?? "static", hasLoader: typeof mod.loader === "function", revalidate: mod.revalidate, dynamicParams: mod.dynamicParams, tags: mod.tags };
-  };
-  for (const r of [...pages, ...table.intercepts, ...table.slots.flatMap((s) => [...s.routes, ...s.intercepts])]) modes.set(r, await modeOf(r));
+  const pageMods = new Map<string, PageModule>();
   const apiMods = new Map<Route, ApiModule>();
-  for (const r of apis) apiMods.set(r, (await import(r.file)) as ApiModule);
+  const apiModsByRel = new Map<string, ApiModule>();
+
+  const allPageRoutes = [...pages, ...table.intercepts, ...table.slots.flatMap((s) => [...s.routes, ...s.intercepts])];
+  let mcpCounts = { tools: 0, prompts: 0, resources: 0 };
+
+  const mcpTask = mcpFiles.length
+    ? (async () => {
+        const { createMcpServer } = await import("./mcp");
+        const s = createMcpServer({ config, modules: await Promise.all(mcpFiles.map(async (file) => ({ file, mod: await import(join(root, file)) }))) });
+        mcpCounts = { tools: s.tools.size, prompts: s.prompts.size, resources: s.resources.length };
+      })()
+    : Promise.resolve();
+
+  await settle(
+    mcpTask,
+    settle(
+      ...allPageRoutes.map(async (r) => {
+        const mod = (await import(r.file)) as PageModule;
+        if (typeof mod.default !== "function") throw new Error(`${rel(root, r.file)}: a page must export a default React component`);
+        pageMods.set(rel(root, r.file), mod);
+        modes.set(r, { render: mod.config?.render ?? "static", hasLoader: typeof mod.loader === "function", revalidate: mod.revalidate, dynamicParams: mod.dynamicParams, tags: mod.tags });
+      }),
+    ),
+    settle(
+      ...apis.map(async (r) => {
+        const mod = (await import(r.file)) as ApiModule;
+        apiMods.set(r, mod);
+        apiModsByRel.set(rel(root, r.file), mod);
+      }),
+    ),
+  );
+
   const dynamic = pages.filter((r) => modes.get(r)!.render === "dynamic" || modes.get(r)!.revalidate !== undefined || modes.get(r)!.dynamicParams);
   if (dynamic.length && !config.features.dynamic) {
     throw new Error(`features.dynamic is off, but these pages render at request time (dynamic, revalidate or dynamicParams):\n${dynamic.map((r) => `  ${r.pattern}`).join("\n")}`);
@@ -212,7 +282,7 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
 
   // ---- browser bundles ----
   const entryFile = join(gen, "entry.tsx");
-  const plugins: BunPlugin[] = [actionStubs(root, actions), serverBoundaries(new Set(Object.values(actions).map(a => join(root, a.file))))];
+  const plugins: BunPlugin[] = [actionStubs(root, actions), serverBoundaries(new Set(Object.values(actions).map((a) => join(root, a.file))))];
   // Dev (islands): React from one vendor bundle, so Fast Refresh can hot-swap island code.
   const hot = !!dev && islandsMode;
   if (hot) {
@@ -222,58 +292,80 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
   } else if (config.client.runtime === "preact") plugins.push(preactAlias(root));
   const preloadOf = new Map<Route, string[]>();
   const islands: Record<string, string> = {};
-  let urlOf: (file: string) => string | undefined = () => undefined;
-
-  if (islandsMode) {
-    // A tiny entry (navigation + island loader) and one chunk per island. React is pulled in
-    // by island chunks only, so pages without islands never download it.
-    const files = walk(join(root, "app")).filter((f) => /\.island\.(tsx|jsx)$/.test(f));
-    const wrappers: string[] = [];
-    const lines: string[] = [];
-    for (const [i, f] of files.entries()) {
-      const mod = (await import(f)) as { hydrate?: Hydrate };
-      const w = join(gen, `i${i}.tsx`);
-      writeFileSync(w, `import C from ${codeLiteral(f)};\nimport { hydrateIsland } from "optz/hydrate";\nexport default (el: Element, props: Record<string, unknown>, ctx: any) => hydrateIsland(el, C as any, props, ctx);\n`);
-      wrappers.push(w);
-      lines.push(`  ${codeLiteral(islandId(root, f))}: { load: () => import("./i${i}.tsx"), hydrate: ${codeLiteral(mod.hydrate ?? "load")} },`);
+  const bundleTask = (async () => {
+    if (islandsMode) {
+      // A tiny entry (navigation + island loader) and one chunk per island. React is pulled in
+      // by island chunks only, so pages without islands never download it.
+      const files = walk(join(root, "app")).filter((f) => /\.island\.(tsx|jsx)$/.test(f));
+      const islandMods = await Promise.all(files.map((f) => import(f) as Promise<{ hydrate?: Hydrate }>));
+      const wrappers: string[] = [];
+      const lines: string[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        const mod = islandMods[i];
+        const w = join(gen, `i${i}.tsx`);
+        writeFileSync(w, `import C from ${codeLiteral(f)};\nimport { hydrateIsland } from "optz/hydrate";\nexport default (el: Element, props: Record<string, unknown>, ctx: any) => hydrateIsland(el, C as any, props, ctx);\n`);
+        wrappers.push(w);
+        lines.push(`  ${codeLiteral(islandId(root, f))}: { load: () => import("./i${i}.tsx"), hydrate: ${codeLiteral(mod.hydrate ?? "load")} },`);
+      }
+      // Speculation rules (dev: off, so edits are never served from a stale prerender).
+      const speculation = speculate;
+      writeFileSync(entryFile, `${hot ? 'import "/assets/dev-vendor/refresh.js";\n' : ""}import { startIslands } from "optz/islands";\nstartIslands({\n${lines.join("\n")}\n}, ${codeLiteral({ navigation: config.client.navigation, prefetch: config.client.prefetch, speculation })});\n`);
+      const result = await bundle([entryFile, ...wrappers], assetsDir, dev, plugins, hot, config);
+      const entryUrl = entryUrls(result, assetsDir);
+      files.forEach((f, i) => (islands[islandId(root, f)] = entryUrl(wrappers[i])));
+      return entryUrl(entryFile);
+    } else {
+      // SPA: the whole page hydrates; one chunk per page and layout.
+      const layoutFiles = [...new Set(pages.flatMap((r) => r.layouts))];
+      const errorFiles = [...new Set(pages.flatMap((r) => (r.error ? [r.error] : [])))];
+      const wrapper = (name: string, file: string) => {
+        const p = join(gen, `${name}.tsx`);
+        writeFileSync(p, `export * from ${codeLiteral(file)};\nexport { default } from ${codeLiteral(file)};\n`);
+        return p;
+      };
+      const pageW = pages.map((r, i) => wrapper(`p${i}`, r.file));
+      const layoutW = layoutFiles.map((f, i) => wrapper(`l${i}`, f));
+      const errorW = errorFiles.map((f, i) => wrapper(`e${i}`, f));
+      const imp = (p: string) => `() => import(${codeLiteral("./" + relative(gen, p))})`;
+      const i18n = config.i18n ? { locales: config.i18n.locales, defaultLocale: config.i18n.defaultLocale, prefixDefault: config.i18n.prefixDefault } : undefined;
+      writeFileSync(
+        entryFile,
+        `import { start } from "optz/runtime";\nstart([\n${pages
+          .map((r, i) => {
+            const m = modes.get(r)!;
+            return `  { pattern: ${codeLiteral(r.pattern)}, segments: ${codeLiteral(r.segments)}, render: ${codeLiteral(m.render === "static" && (m.revalidate !== undefined || m.dynamicParams) ? "dynamic" : m.render)}, hasLoader: ${m.hasLoader}, load: ${imp(pageW[i])}, layouts: [${r.layouts.map((l) => imp(layoutW[layoutFiles.indexOf(l)])).join(", ")}]${r.error ? `, error: ${imp(errorW[errorFiles.indexOf(r.error)])}` : ""} },`;
+          })
+          .join("\n")}\n], ${codeLiteral(i18n ?? null)});\n`,
+      );
+      const result = await bundle([entryFile, ...pageW, ...layoutW, ...errorW], assetsDir, dev, [...plugins, stripServerExports(routesDir)], false, config);
+      const entryUrl = entryUrls(result, assetsDir);
+      const layouts = new Map(layoutFiles.map((file, i) => [file, entryUrl(layoutW[i])]));
+      pages.forEach((r, i) => preloadOf.set(r, [entryUrl(pageW[i]), ...r.layouts.map((l) => layouts.get(l)!)]));
+      return entryUrl(entryFile);
     }
-    // Speculation rules (dev: off, so edits are never served from a stale prerender).
-    const speculation = speculate;
-    writeFileSync(entryFile, `${hot ? 'import "/assets/dev-vendor/refresh.js";\n' : ""}import { startIslands } from "optz/islands";\nstartIslands({\n${lines.join("\n")}\n}, ${codeLiteral({ navigation: config.client.navigation, prefetch: config.client.prefetch, speculation })});\n`);
-    const result = await bundle([entryFile, ...wrappers], assetsDir, dev, plugins, hot, config);
-    urlOf = (file) => outputUrl(result, assetsDir, file);
-    files.forEach((f, i) => (islands[islandId(root, f)] = urlOf(wrappers[i])!));
-  } else {
-    // SPA: the whole page hydrates; one chunk per page and layout.
-    const layoutFiles = [...new Set(pages.flatMap((r) => r.layouts))];
-    const errorFiles = [...new Set(pages.flatMap((r) => (r.error ? [r.error] : [])))];
-    const wrapper = (name: string, file: string) => {
-      const p = join(gen, `${name}.tsx`);
-      writeFileSync(p, `export * from ${codeLiteral(file)};\nexport { default } from ${codeLiteral(file)};\n`);
-      return p;
-    };
-    const pageW = pages.map((r, i) => wrapper(`p${i}`, r.file));
-    const layoutW = layoutFiles.map((f, i) => wrapper(`l${i}`, f));
-    const errorW = errorFiles.map((f, i) => wrapper(`e${i}`, f));
-    const imp = (p: string) => `() => import(${codeLiteral("./" + relative(gen, p))})`;
-    const i18n = config.i18n ? { locales: config.i18n.locales, defaultLocale: config.i18n.defaultLocale, prefixDefault: config.i18n.prefixDefault } : undefined;
-    writeFileSync(
-      entryFile,
-      `import { start } from "optz/runtime";\nstart([\n${pages
-        .map((r, i) => {
-          const m = modes.get(r)!;
-          return `  { pattern: ${codeLiteral(r.pattern)}, segments: ${codeLiteral(r.segments)}, render: ${codeLiteral(m.render === "static" && (m.revalidate !== undefined || m.dynamicParams) ? "dynamic" : m.render)}, hasLoader: ${m.hasLoader}, load: ${imp(pageW[i])}, layouts: [${r.layouts.map((l) => imp(layoutW[layoutFiles.indexOf(l)])).join(", ")}]${r.error ? `, error: ${imp(errorW[errorFiles.indexOf(r.error)])}` : ""} },`;
-        })
-        .join("\n")}\n], ${codeLiteral(i18n ?? null)});\n`,
-    );
-    const result = await bundle([entryFile, ...pageW, ...layoutW, ...errorW], assetsDir, dev, [...plugins, stripServerExports(routesDir)], false, config);
-    urlOf = (file) => outputUrl(result, assetsDir, file);
-    pages.forEach((r, i) => preloadOf.set(r, [urlOf(pageW[i]), ...r.layouts.map((l) => urlOf(layoutW[layoutFiles.indexOf(l)]))].filter(Boolean) as string[]));
-  }
-  const entryUrl = urlOf(entryFile)!;
-  const fonts = config.fonts?.length && !dev ? await (await import("./fonts")).buildFonts(config.fonts, assetsDir) : { css: "", preload: [] as string[] };
-  const css = await buildCss(root, config, assetsDir, dev, fonts.css);
-  if (existsSync(join(root, "public"))) cpSync(join(root, "public"), staticDir, { recursive: true });
+  })();
+
+  const tailwindTask = compileTailwindCss(root, config, gen, dev);
+  const fontsTask = config.fonts?.length && !dev
+    ? import("./fonts").then((m) => m.buildFonts(config.fonts!, assetsDir))
+    : { css: "", preload: [] as string[] };
+  const [entryUrl, tailwindCss, fonts] = await settle(bundleTask, tailwindTask, fontsTask);
+  const css = await emitCss(assetsDir, tailwindCss, fonts.css);
+  // Keep the public/ overlay deterministic even when a project provides an asset at the same path.
+  const publicDir = join(root, "public");
+  if (existsSync(publicDir)) await cp(publicDir, staticDir, { recursive: true });
+
+  const madeDirs = new Set<string>([staticDir, assetsDir]);
+  const write = (file: string, content: string | Uint8Array) => {
+    const dir = dirname(file);
+    if (!madeDirs.has(dir)) {
+      mkdirSync(dir, { recursive: true });
+      madeDirs.add(dir);
+    }
+    writeFileSync(file, content);
+  };
+
   if (speculate) {
     // Prerender same-site pages when a link is hovered or pressed (Chromium). Served as a file
     // named by the Speculation-Rules response header: no inline script, so CSP stays strict.
@@ -332,35 +424,43 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
   if (!dev) {
     const platform = bunPlatform(root, config);
     const app = await createApp({ manifest, config: { ...config, features: { ...config.features, cache: false } }, files: new Map(), platform, prerender: true });
-    const get = async (path: string, headers: Record<string, string> = {}) => app.fetch(new Request("http://build" + path, { headers }));
+    const get = (path: string, headers?: Record<string, string>) => app.fetch(headers ? new Request("http://build" + path, { headers }) : new Request("http://build" + path));
     const locales = config.i18n?.locales ?? [undefined];
     const localized = (path: string, l?: string) =>
       !l || !config.i18n || (l === config.i18n.defaultLocale && !config.i18n.prefixDefault) ? path : `/${l}${path === "/" ? "" : path}`;
 
+    const tasks: Array<() => Promise<void>> = [];
+
     for (const mr of manifest.routes) {
-      const page = mr.kind === "page" ? await import(join(root, mr.file)) as PageModule : null;
       if (mr.kind === "api") {
-        const mod = apiMods.get(all.find((r) => rel(root, r.file) === mr.file)!)!;
+        const mod = apiModsByRel.get(mr.file)!;
         if (!mod.prerender) continue;
         const hasParams = mr.segments.some((s) => s.kind !== "static");
         if (hasParams && !mod.paths) throw new Error(`${mr.file}: a prerendered API route with parameters needs \`export function paths()\``);
-        for (const params of hasParams ? await mod.paths!() : [{}]) {
-          const path = fillPattern(mr.segments, params);
-          const res = await get(path);
-          if (res.status !== 200) throw new Error(`${mr.file}: GET ${path} answered ${res.status} at build time`);
-          write(join(staticDir, apiStaticPath(path)), new Uint8Array(await res.arrayBuffer()));
-          manifest.apiStatic[path] = { file: apiStaticPath(path), type: res.headers.get("content-type") ?? "application/json", headers: prerenderHeaders(res.headers) };
-          rendered++;
+        const paramSets = hasParams ? await mod.paths!() : [{}];
+        for (const params of paramSets) {
+          tasks.push(async () => {
+            const path = fillPattern(mr.segments, params);
+            const res = await get(path);
+            if (res.status !== 200) throw new Error(`${mr.file}: GET ${path} answered ${res.status} at build time`);
+            write(join(staticDir, apiStaticPath(path)), new Uint8Array(await res.arrayBuffer()));
+            manifest.apiStatic[path] = { file: apiStaticPath(path), type: res.headers.get("content-type") ?? "application/json", headers: prerenderHeaders(res.headers) };
+            rendered++;
+          });
         }
         continue;
       }
+      const page = pageMods.get(mr.file) ?? ((await import(join(root, mr.file))) as PageModule);
       if (!page || mr.render === "dynamic") continue;
       if (mr.render === "client") {
         mr.shell = `/_optz/shells/${hash(mr.pattern)}.html`;
-        const res = await get(mr.pattern.replace(/\[\[?\.{0,3}(\w+)\]?\]/g, "_$1_"));
-        if (res.status !== 200) throw new Error(`${mr.file}: rendering its shell failed (${res.status})`);
-        write(join(staticDir, mr.shell), await res.text());
-        rendered++;
+        const shellPath = mr.shell;
+        tasks.push(async () => {
+          const res = await get(mr.pattern.replace(/\[\[?\.{0,3}(\w+)\]?\]/g, "_$1_"));
+          if (res.status !== 200) throw new Error(`${mr.file}: rendering its shell failed (${res.status})`);
+          write(join(staticDir, shellPath), await res.text());
+          rendered++;
+        });
         continue;
       }
       const needsPaths = mr.segments.some((s) => s.kind === "param" || s.kind === "rest");
@@ -369,43 +469,59 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
       }
       for (const locale of locales) {
         const sets = page.paths ? await page.paths({ locale }) : needsPaths ? [] : [{}];
-        const one = async (params: Record<string, string>) => {
-          const path = localized(fillPattern(mr.segments, params), locale);
-          const res = await get(path);
-          if (res.status >= 300 && res.status < 400) {
-            const location = res.headers.get("Location") ?? "/";
-            manifest.redirects[path] = { status: res.status, location };
-            write(join(staticDir, dataPath(path)), JSON.stringify({ redirect: location }));
-            return;
-          }
-          if (res.status >= 500) throw new Error(`${mr.file}: rendering ${path} failed (see the error above)`);
-          if (res.status !== 200) return;
-          write(join(staticDir, htmlPath(path)), await res.text());
-          if (!islandsMode) {
-            const d = await get(dataPath(path));
-            if (d.status === 200) write(join(staticDir, dataPath(path)), await d.text());
-          }
-          if (mr.og) {
-            const og = await get(ogPath(path));
-            if (og.status === 200) write(join(staticDir, ogPath(path)), new Uint8Array(await og.arrayBuffer()));
-          }
-          rendered++;
-        };
-        // A few at a time: loaders that wait on I/O (a CMS, a database) overlap.
-        for (let i = 0; i < sets.length; i += PRERENDER_CONCURRENCY) await Promise.all(sets.slice(i, i + PRERENDER_CONCURRENCY).map(one));
+        for (const params of sets) {
+          tasks.push(async () => {
+            const path = localized(fillPattern(mr.segments, params), locale);
+            const res = await get(path);
+            if (res.status >= 300 && res.status < 400) {
+              const location = res.headers.get("Location") ?? "/";
+              manifest.redirects[path] = { status: res.status, location };
+              write(join(staticDir, dataPath(path)), JSON.stringify({ redirect: location }));
+              return;
+            }
+            if (res.status >= 500) throw new Error(`${mr.file}: rendering ${path} failed (see the error above)`);
+            if (res.status !== 200) return;
+            const htmlText = await res.text();
+            write(join(staticDir, htmlPath(path)), htmlText);
+            const extras: Array<Promise<void>> = [];
+            if (!islandsMode) {
+              extras.push(
+                get(dataPath(path)).then(async (d) => {
+                  if (d.status === 200) write(join(staticDir, dataPath(path)), await d.text());
+                }),
+              );
+            }
+            if (mr.og) {
+              extras.push(
+                get(ogPath(path)).then(async (og) => {
+                  if (og.status === 200) write(join(staticDir, ogPath(path)), new Uint8Array(await og.arrayBuffer()));
+                }),
+              );
+            }
+            await settle(...extras);
+            rendered++;
+          });
+        }
       }
     }
     if (manifest.notFound) {
       for (const locale of locales) {
-        const res = await get(`/_optz/404${locale ? `?locale=${locale}` : ""}`);
-        const file = locale && localized("/", locale) !== "/" ? `${locale}/404.html` : "404.html";
-        if (res.status === 404 && (res.headers.get("content-type") ?? "").includes("html")) write(join(staticDir, file), await res.text());
+        tasks.push(async () => {
+          const res = await get(`/_optz/404${locale ? `?locale=${locale}` : ""}`);
+          const file = locale && localized("/", locale) !== "/" ? `${locale}/404.html` : "404.html";
+          if (res.status === 404 && (res.headers.get("content-type") ?? "").includes("html")) write(join(staticDir, file), await res.text());
+        });
       }
     }
-    const { buildSeoFiles } = await import("./seo");
-    rendered += await buildSeoFiles(root, config, staticDir);
-    const { buildLlmsFiles } = await import("./llms");
-    rendered += await buildLlmsFiles(root, config, staticDir);
+
+    await runPool(tasks, PRERENDER_CONCURRENCY, (fn) => fn());
+
+    const [{ buildSeoFiles }, { buildLlmsFiles }] = await Promise.all([import("./seo"), import("./llms")]);
+    const [seoCount, llmsCount] = await settle(buildSeoFiles(root, config, staticDir), buildLlmsFiles(root, config, staticDir));
+    manifest.apiStatic = sortedPaths(manifest.apiStatic);
+    manifest.redirects = sortedPaths(manifest.redirects);
+    rendered += seoCount + llmsCount;
+
     // Static hosts never read the manifest: redirects become a page that forwards (any host)
     // and a _redirects file (Netlify, Cloudflare Pages).
     const redirects = Object.entries(manifest.redirects);
@@ -420,14 +536,22 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
       appendFileSync(join(staticDir, "_redirects"), redirects.map(([from, r]) => `${from} ${r.location} ${r.status === 308 ? 301 : r.status === 307 ? 302 : r.status}`).join("\n") + "\n");
       console.log(`optz: ${redirects.length} redirect${redirects.length === 1 ? "" : "s"} as forwarding pages and _redirects:\n${redirects.map(([f, r]) => `  ${f} -> ${r.location} (${r.status})`).join("\n")}`);
     }
-    precompress(staticDir);
+    await precompress(staticDir);
+    // ISR starts aging when the completed build can be published.
+    manifest.builtAt = Date.now();
   }
   writeFileSync(join(out, "manifest.json"), JSON.stringify(manifest, null, 1));
   if (out !== final) {
     const old = `${final}.old`;
     rmSync(old, { recursive: true, force: true });
-    if (existsSync(final)) renameSync(final, old);
-    renameSync(out, final);
+    const previous = existsSync(final);
+    if (previous) renameSync(final, old);
+    try {
+      renameSync(out, final);
+    } catch (error) {
+      if (previous && !existsSync(final)) renameSync(old, final);
+      throw error;
+    }
     rmSync(old, { recursive: true, force: true });
   }
   const ms = Math.round(performance.now() - t0);
@@ -447,8 +571,12 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
   return manifest;
 }
 
-/** Pages of one route pre-rendered at the same time. */
-const PRERENDER_CONCURRENCY = 8;
+/** Pages pre-rendered concurrently. */
+const PRERENDER_CONCURRENCY = Math.min(8, availableParallelism());
+
+function sortedPaths<T>(entries: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.keys(entries).sort().map((key) => [key, entries[key]]));
+}
 
 async function bundle(entrypoints: string[], outdir: string, dev: boolean | undefined, plugins: BunPlugin[], reactFastRefresh = false, config?: ResolvedConfig) {
   const result = await Bun.build({
@@ -472,13 +600,16 @@ async function bundle(entrypoints: string[], outdir: string, dev: boolean | unde
   return result;
 }
 
-function outputUrl(result: Awaited<ReturnType<typeof Bun.build>>, assetsDir: string, srcFile: string) {
-  const base = srcFile.split("/").pop()!.replace(/\.tsx$/, "");
-  const o = result.outputs.find((o) => o.kind === "entry-point" && o.path.split("/").pop()!.startsWith(`${base}-`));
-  return o ? `/assets/${relative(assetsDir, o.path)}` : undefined;
-}
-
-function write(file: string, content: string | Uint8Array) {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, content);
+function entryUrls(result: Awaited<ReturnType<typeof Bun.build>>, assetsDir: string) {
+  const entries = new Map<string, string>();
+  for (const output of result.outputs) {
+    if (output.kind !== "entry-point") continue;
+    const filename = basename(output.path);
+    entries.set(filename.slice(0, filename.lastIndexOf("-")), "/assets/" + relative(assetsDir, output.path).replaceAll("\\", "/"));
+  }
+  return (file: string): string => {
+    const url = entries.get(basename(file, extname(file)));
+    if (!url) throw new Error(`optz: client bundle did not emit an entry for ${file}`);
+    return url;
+  };
 }

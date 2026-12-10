@@ -11,3 +11,4 @@ __pycache__/
 
 # Local full-stack starter state (never publish databases or attachments).
 .data/
+.vercel

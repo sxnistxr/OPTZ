@@ -33,8 +33,12 @@ test("a failed build leaves the previous dist/ in place", async () => {
   console.log = () => {};
   const err = console.error;
   console.error = () => {};
-  await build({ root, config: resolveConfig({}) });
-  expect(readFileSync(join(root, "dist/static/index.html"), "utf8")).toContain("home v1");
+  const manifest = await build({ root, config: resolveConfig({}) });
+  const html = readFileSync(join(root, "dist/static/index.html"), "utf8");
+  expect(html).toContain("home v1");
+  expect(manifest.entry).toMatch(/^\/assets\/.+\.js$/);
+  expect(html).toContain(manifest.entry);
+  expect(existsSync(join(root, "dist/static", manifest.entry.slice(1)))).toBe(true);
   // A new page that fails to render (a changed file would come from the module cache).
   file("app/routes/broken.tsx", 'export default function Broken(): never { throw new Error("broken"); }\n');
   await expect(build({ root, config: resolveConfig({}) })).rejects.toThrow();

@@ -18,6 +18,17 @@ import { resolveConfig, type Config, type ResolvedConfig } from "./types";
 
 const root = process.cwd();
 const [cmd, ...args] = process.argv.slice(2);
+// Bun chooses the JSX transform at startup. React must see the same mode as the transpiler.
+if ((cmd === "build" || cmd === "export" || cmd === "start") && process.env.NODE_ENV === undefined) {
+  const child = Bun.spawn([process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
+    cwd: root,
+    stdio: ["inherit", "inherit", "inherit"],
+    env: { ...process.env, NODE_ENV: "production" },
+  });
+  process.once("SIGINT", () => child.kill("SIGINT"));
+  process.once("SIGTERM", () => child.kill("SIGTERM"));
+  process.exit(await child.exited);
+}
 // React picks its production build from NODE_ENV; `optz start` and `build` must never run the
 // development one (several times slower, and noisy).
 if (cmd !== "dev" && cmd !== "__dev-child" && cmd !== "mcp" && cmd !== "env") process.env.NODE_ENV ??= "production";
@@ -39,12 +50,21 @@ async function loadConfig(): Promise<ResolvedConfig> {
   return resolveConfig({});
 }
 
+function flagValue(list: string[], name: string): string | undefined {
+  const prefix = `--${name}=`;
+  const eq = list.find((a) => a.startsWith(prefix));
+  if (eq) return eq.slice(prefix.length);
+  const idx = list.indexOf(`--${name}`);
+  if (idx >= 0 && list[idx + 1] && !list[idx + 1].startsWith("--")) return list[idx + 1];
+  return undefined;
+}
+
 switch (cmd) {
   case "build": {
     const { build } = await import("./build");
     const config = await loadConfig();
     const manifest = await build({ root, config });
-    const target = args.find((a) => a.startsWith("--target="))?.slice(9) ?? (args.includes("--target") ? args[args.indexOf("--target") + 1] : undefined);
+    const target = flagValue(args, "target");
     if (args.includes("--compile") || target === "edge") {
       const { buildServerBundle } = await import("./server-bundle");
       if (args.includes("--compile")) await buildServerBundle({ root, config, manifest, target: "bun" });
@@ -67,12 +87,25 @@ switch (cmd) {
     break;
   }
   case "start": {
-    const { serve } = await import("./server");
+    const { serveCluster } = await import("./server");
+    const { nativeStaticMode, resolveWorkerCount } = await import("./workers");
     if (!existsSync(join(root, "dist/manifest.json"))) {
       console.error("optz: no build found. Run `optz build` first.");
       process.exit(1);
     }
-    await serve({ root, config: await loadConfig() });
+    const config = await loadConfig();
+    const workers = resolveWorkerCount(flagValue(args, "workers") ?? process.env.OPTZ_WORKERS ?? config.server.workers);
+    const rawNative = flagValue(args, "native-static") ?? (args.includes("--native-static") ? "all" : process.env.OPTZ_NATIVE_STATIC);
+    config.server.nativeStatic = nativeStaticMode(rawNative) ?? config.server.nativeStatic;
+    await serveCluster({ root, config, workers });
+    break;
+  }
+  case "__start-worker": {
+    const { serve } = await import("./server");
+    const { nativeStaticMode } = await import("./workers");
+    const config = await loadConfig();
+    config.server.nativeStatic = nativeStaticMode(process.env.OPTZ_NATIVE_STATIC) ?? config.server.nativeStatic;
+    await serve({ root, config, reusePort: process.env.OPTZ_REUSE_PORT === "1" });
     break;
   }
   case "check": {
@@ -89,18 +122,18 @@ switch (cmd) {
   }
   case "nginx": {
     const { nginxConfig } = await import("./nginx");
-    const tls = args.indexOf("--tls");
-    const certDir = tls >= 0 ? args[tls + 1] : undefined;
-    const positional = args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--tls" && args[i - 1] !== "--server-name" && args[i - 1] !== "--upstream-ca");
-    const sn = args.indexOf("--server-name");
+    const certDir = flagValue(args, "tls");
+    const positional = args.filter((a, i) => !a.startsWith("--") && !["--tls", "--server-name", "--upstream-ca", "--workers"].includes(args[i - 1] ?? ""));
+    const rawWorkers = flagValue(args, "workers");
     const hasMiddleware = ["ts", "tsx", "js"].some((e) => existsSync(join(root, `app/middleware.${e}`)));
     process.stdout.write(
       nginxConfig(await loadConfig(), {
         distDir: positional[0] ?? join(root, "dist"),
         tls: certDir ? { certDir } : undefined,
-        serverName: sn >= 0 ? args[sn + 1] : undefined,
+        serverName: flagValue(args, "server-name"),
         hasMiddleware,
-        upstreamCaFile: args.includes("--upstream-ca") ? args[args.indexOf("--upstream-ca") + 1] : undefined,
+        upstreamCaFile: flagValue(args, "upstream-ca"),
+        workers: rawWorkers ? Number(rawWorkers) : undefined,
       }),
     );
     break;
@@ -149,7 +182,7 @@ switch (cmd) {
   }
   case "agents": {
     const { AGENT_CLIENTS, writeAgentFiles } = await import("./agents");
-    const only = args.find((a) => a.startsWith("--only="))?.slice(7) ?? (args.includes("--only") ? args[args.indexOf("--only") + 1] : undefined);
+    const only = flagValue(args, "only");
     const clients = only ? (only.split(",").map((c) => c.trim()) as typeof AGENT_CLIENTS) : AGENT_CLIENTS;
     const bad = clients.filter((c) => !AGENT_CLIENTS.includes(c));
     if (bad.length) {
@@ -166,7 +199,7 @@ switch (cmd) {
       console.error("usage: optz create <dir>");
       process.exit(2);
     }
-    const template = args.includes("--template") ? args[args.indexOf("--template") + 1] : "basic";
+    const template = flagValue(args, "template") ?? "basic";
     if (template !== "basic" && template !== "fullstack") throw new Error("Unknown template; use basic or fullstack");
     create(resolve(dir), template);
     break;
@@ -179,9 +212,11 @@ switch (cmd) {
                       --compile       also dist/server, a single executable
                       --target edge   also dist/edge/worker.js (Workers, Deno, Vercel Edge)
   optz start          serve the build (PORT/HOST env vars override optz.config.ts)
+                      --workers N|auto       run N worker processes (SO_REUSEPORT on Linux)
+                      --native-static [all|auto|false]  Bun static route dispatch mode
   optz export         static site in dist/static (no server features)
   optz check          generate route types and type-check (tsc)
-  optz nginx [dir] [--tls certdir] [--upstream-ca file]   print an nginx config (dir: deployed dist/ path)
+  optz nginx [dir] [--tls certdir] [--upstream-ca file] [--workers N]   print an nginx config (dir: deployed dist/ path)
   optz create <dir>   start a new app
   optz mcp            MCP server (stdio) with this project's tools, for coding agents
   optz agents         write AGENTS.md, agent skills and MCP configs for Claude Code,
