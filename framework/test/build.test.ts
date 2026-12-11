@@ -3,7 +3,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { build } from "../src/build";
+import { build, entryUrls } from "../src/build";
 import { resolveConfig } from "../src/types";
 
 // Inside the repo, so "optz" and React resolve from the workspace.
@@ -17,6 +17,57 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 file("app/routes/index.tsx", "export default function Home() { return <h1>home v1</h1>; }\n");
 file("app/routes/old.tsx", 'import { redirect } from "optz";\nexport const loader = () => { throw redirect("/new", 308); };\nexport default function Old() { return null; }\n');
 file("app/routes/new.tsx", "export default function New() { return <h1>new</h1>; }\n");
+
+test("entryUrls resolves POSIX and Windows entry-point paths to /assets URLs", () => {
+  const posixResult = {
+    outputs: [
+      { kind: "chunk", path: "/app/dist/static/assets/c-111111.js" },
+      { kind: "entry-point", path: "/app/dist/static/assets/entry-abc123.js" },
+      { kind: "entry-point", path: "/app/dist/static/assets/sub/i0-def456.js" },
+    ],
+  } as unknown as Awaited<ReturnType<typeof Bun.build>>;
+  expect(entryUrls(posixResult, "/app/dist/static/assets")("/app/.optz/gen/entry.tsx")).toBe("/assets/entry-abc123.js");
+  expect(entryUrls(posixResult, "/app/dist/static/assets")("/app/.optz/gen/i0.tsx")).toBe("/assets/sub/i0-def456.js");
+
+  const winResult = {
+    outputs: [
+      { kind: "chunk", path: "C:\\app\\dist\\static\\assets\\c-111111.js" },
+      { kind: "entry-point", path: "C:\\app\\dist\\static\\assets\\entry-abc123.js" },
+      { kind: "entry-point", path: "C:\\app\\dist\\static\\assets\\sub\\i0-def456.js" },
+    ],
+  } as unknown as Awaited<ReturnType<typeof Bun.build>>;
+  expect(entryUrls(winResult, "C:\\app\\dist\\static\\assets")("C:\\app\\.optz\\gen\\entry.tsx")).toBe("/assets/entry-abc123.js");
+  expect(entryUrls(winResult, "C:\\app\\dist\\static\\assets")("C:\\app\\.optz\\gen\\i0.tsx")).toBe("/assets/sub/i0-def456.js");
+});
+
+test("dev islands build emits valid asset URLs and syntactically valid Fast Refresh output", async () => {
+  const devRoot = join(root, "dev-islands");
+  const writeDev = (f: string, s: string) => {
+    mkdirSync(join(devRoot, f, ".."), { recursive: true });
+    writeFileSync(join(devRoot, f), s);
+  };
+  writeDev("package.json", JSON.stringify({ name: "dev-islands-test", private: true }));
+  writeDev(
+    "app/components/Counter.island.tsx",
+    'import { useState } from "react";\nexport default function Counter() {\n  const [n, setN] = useState(0);\n  return <button onClick={() => setN((v) => v + 1)}>{n}</button>;\n}\n',
+  );
+  writeDev("app/routes/index.tsx", 'import Counter from "../components/Counter.island";\nexport default function Home() { return <Counter />; }\n');
+
+  const log = console.log;
+  console.log = () => {};
+  const manifest = await build({ root: devRoot, config: resolveConfig({}), dev: true });
+  console.log = log;
+
+  expect(manifest.entry).toMatch(/^\/assets\/entry-[^\\]+\.js$/);
+  const islandUrl = Object.values(manifest.islands)[0];
+  expect(islandUrl).toMatch(/^\/assets\/i0-[^\\]+\.js$/);
+
+  const builtIsland = readFileSync(join(devRoot, ".optz/dev/static", islandUrl.slice(1)), "utf8");
+  // refreshFix must rewrite `export default function Counter` so Fast Refresh does not emit
+  // duplicate `const Counter = ...; var Counter = Counter;` bindings.
+  expect(() => new Bun.Transpiler({ loader: "js" }).transformSync(builtIsland)).not.toThrow();
+  expect(builtIsland).not.toMatch(/\bconst\s+Counter\b[\s\S]*\bvar\s+Counter\s*=/);
+});
 
 test("export writes forwarding pages and _redirects for redirects", async () => {
   const log = console.log;

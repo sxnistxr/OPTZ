@@ -11,7 +11,7 @@ import { availableParallelism } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cp, readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, join, relative } from "node:path";
+import { dirname, extname, join, relative, win32 } from "node:path";
 import type { BunPlugin } from "bun";
 import { writeTypes } from "./codegen";
 import { outDirFor, type Manifest, type ManifestRoute } from "./manifest";
@@ -600,15 +600,22 @@ async function bundle(entrypoints: string[], outdir: string, dev: boolean | unde
   return result;
 }
 
-function entryUrls(result: Awaited<ReturnType<typeof Bun.build>>, assetsDir: string) {
+// Bun reports output paths with the platform's separator. Match and relativize them with
+// separator-agnostic helpers so Windows builds emit valid /assets URLs too.
+const fileBase = (p: string) => p.split(/[/\\]/).pop()!;
+
+export function entryUrls(result: Pick<Awaited<ReturnType<typeof Bun.build>>, "outputs">, assetsDir: string) {
   const entries = new Map<string, string>();
   for (const output of result.outputs) {
     if (output.kind !== "entry-point") continue;
-    const filename = basename(output.path);
-    entries.set(filename.slice(0, filename.lastIndexOf("-")), "/assets/" + relative(assetsDir, output.path).replaceAll("\\", "/"));
+    const filename = fileBase(output.path);
+    const rel = (assetsDir.includes("\\") || output.path.includes("\\") ? win32.relative : relative)(assetsDir, output.path);
+    entries.set(filename.slice(0, filename.lastIndexOf("-")), "/assets/" + rel.replaceAll("\\", "/"));
   }
   return (file: string): string => {
-    const url = entries.get(basename(file, extname(file)));
+    const base = fileBase(file);
+    const ext = extname(base);
+    const url = entries.get(ext ? base.slice(0, -ext.length) : base);
     if (!url) throw new Error(`optz: client bundle did not emit an entry for ${file}`);
     return url;
   };

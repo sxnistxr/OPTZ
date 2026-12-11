@@ -88,8 +88,8 @@ function hydrateAll(registry: Record<string, IslandEntry>, root: ParentNode) {
         },
         { rootMargin: "200px" },
       );
-      // The wrapper is display:contents (no box of its own), so watch its first child.
-      io.observe(el.firstElementChild ?? el);
+      // The wrapper is display:contents (no box of its own), so watch its first child, or its parent if SSR rendered empty.
+      io.observe(el.firstElementChild ?? el.parentElement ?? el);
     } else if (when === "idle") {
       (window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 200)))(go);
     } else go();
