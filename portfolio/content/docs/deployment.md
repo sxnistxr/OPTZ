@@ -101,5 +101,6 @@ Local SQLite and file storage are not edge-worker adapters.
 
 - Logs: `journalctl -u optz -u optz-web -f`
 - Restart: `sudo systemctl restart optz optz-web`
+- Restarts don't drop requests: on SIGTERM (or Ctrl-C), `optz start` stops taking new connections and finishes the requests in flight and any `after()`, `waitUntil()` and ISR work before it exits, for up to `server.shutdownTimeout` seconds (default 10). A second signal exits at once.
 - Memory per connection on the box: `bash /srv/optz/ops/vps-mem.sh`
 - Restore a backup: `ops/RESTORE.md`
