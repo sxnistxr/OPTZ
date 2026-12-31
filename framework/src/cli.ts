@@ -14,12 +14,15 @@
 import { existsSync, watch } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
+import { needsProductionRespawn } from "./jsx-mode";
 import { resolveConfig, type Config, type ResolvedConfig } from "./types";
 
 const root = process.cwd();
 const [cmd, ...args] = process.argv.slice(2);
 // Bun chooses the JSX transform at startup. React must see the same mode as the transpiler.
-if ((cmd === "build" || cmd === "export" || cmd === "start") && process.env.NODE_ENV === undefined) {
+// For `start`, when tsconfig pins "jsx": "react-jsx" the transform is already the production
+// one, so this process serves directly; otherwise it re-runs itself with NODE_ENV=production.
+if (needsProductionRespawn(cmd, process.env, root)) {
   const child = Bun.spawn([process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
     cwd: root,
     stdio: ["inherit", "inherit", "inherit"],
