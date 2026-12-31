@@ -28,12 +28,12 @@ export interface Platform {
   hash?(data: Uint8Array | string): string;
   gzip?(data: Uint8Array): Uint8Array;
   brotli?(data: Uint8Array): Uint8Array;
+  /** Dev only: the error overlay page for a render error (the Bun dev server provides it). */
+  devErrorPage?(error: unknown, build: number): Promise<Response>;
   /** The image optimizer behind /_optz/image (needs a native image library). */
   images?(req: Request, url: URL, files: Map<string, StaticEntry>): Promise<Response>;
   /** Renders an Open Graph image component to PNG. */
   og?(mod: unknown, props: Record<string, unknown>): Promise<Uint8Array>;
-  /** Dev only: the error overlay page for a render error (the Bun dev server provides it). */
-  devErrorPage?(error: unknown, build: number): Promise<Response>;
 }
 
 export interface AppOptions {
