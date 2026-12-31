@@ -54,6 +54,10 @@ export function bunPlatform(root: string, config: ResolvedConfig): Platform {
     brotli: (b) => brotliCompressSync(b, { params: { [zc.BROTLI_PARAM_QUALITY]: 5 } }),
     images: async (req, url, files) => (await import("./image")).handleImage(req, url, { root, config, files }),
     og: async (mod, props) => (await import("./og")).renderOg(root, mod as never, props),
+    devErrorPage: async (error, build) => {
+      const { overlayPage, toOverlayError } = await import("./dev-overlay");
+      return new Response(overlayPage(toOverlayError(error, root, "render"), build), { status: 500, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    },
   };
 }
 

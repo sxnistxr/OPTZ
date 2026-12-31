@@ -145,12 +145,18 @@ switch (cmd) {
     const { build } = await import("./build");
     const { serve } = await import("./server");
     const config = await loadConfig();
+    const port = Number(process.env.PORT ?? config.port ?? 3001);
     try {
       await build({ root, config, dev: true });
     } catch (e) {
       console.error("optz: build failed:\n", e);
+      // The browser shows the error until the next save rebuilds.
+      const [{ serveBuildError }, { toOverlayError }] = await Promise.all([import("./dev"), import("./dev-overlay")]);
+      const server = serveBuildError(toOverlayError(e, root, "build"), { port, hostname: process.env.HOST ?? config.hostname ?? "127.0.0.1" });
+      console.log(`optz: showing the build error on http://${server.hostname}:${server.port}`);
+      break;
     }
-    await serve({ root, config, dev: true, port: Number(process.env.PORT ?? config.port ?? 3001) });
+    await serve({ root, config, dev: true, port });
     break;
   }
   case "dev": {
