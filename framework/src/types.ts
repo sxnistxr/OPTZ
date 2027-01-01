@@ -1,5 +1,6 @@
 // Public types for route modules, API routes, middleware and config.
 import type { ComponentType, ReactNode } from "react";
+import type { CacheStore } from "./cache-store";
 
 export type Params = Record<string, string>;
 
@@ -371,6 +372,10 @@ export interface Config {
     maxBytes?: number;
     /** Applied to dynamic pages and API GETs that don't set `cache`. Default none. */
     default?: RouteCache;
+    /** Keeps ISR pages and cached responses across restarts and instances: `diskStore()` or
+     *  `redisStore()` from optz/cache, or your own. Memory stays in front of it. Default none
+     *  (memory only). */
+    store?: CacheStore;
   };
 
   server?: {
@@ -426,7 +431,7 @@ export interface ResolvedConfig extends Config {
   images: NonNullable<Config["images"]> & { sizes: number[]; formats: Array<"avif" | "webp">; quality: number; cacheMB: number };
   client: Required<NonNullable<Config["client"]>>;
   features: Required<NonNullable<Config["features"]>>;
-  cache: { maxEntries: number; maxBytes: number; default?: RouteCache };
+  cache: { maxEntries: number; maxBytes: number; default?: RouteCache; store?: CacheStore };
   server: Required<NonNullable<Config["server"]>>;
 }
 
