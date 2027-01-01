@@ -419,6 +419,7 @@ await app.post("/api/notes", { text: "hi" });                         // JSON bo
 | Bun server | `optz build && optz start` | the fastest option; `optz nginx` for the proxy in front |
 | Single executable | `optz build --compile` | `dist/server`: one file with the runtime, code, pages and assets (~105 MB) |
 | Edge worker | `optz build --target edge` | `dist/edge/worker.js` + `wrangler.toml`: Cloudflare Workers, Deno Deploy, Vercel Edge |
+| Cloudflare Pages | `optz build --target cloudflare` | `dist/cloudflare/`: `public/_worker.js`, the assets and `wrangler.toml`, for `npx wrangler pages deploy` |
 | Static site | `optz export` | `dist/static` for any static host (no server features) |
 
 On edge workers, `fetch(request, env, ctx)` gets the platform's bindings: read them with

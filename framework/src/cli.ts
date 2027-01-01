@@ -2,7 +2,7 @@
 // optz <command>
 //   dev            develop with live reload (http://127.0.0.1:3001)
 //   build          production build into dist/ (--compile: also a single executable,
-//                  --target edge: also an edge worker)
+//                  --target edge: also an edge worker, --target cloudflare: a Pages project)
 //   start          serve dist/ (PORT and HOST env vars override optz.config.ts)
 //   export         static site in dist/static for any static host (no server features)
 //   check          generate route types and type-check the project (tsc)
@@ -69,6 +69,11 @@ switch (cmd) {
       const { buildServerBundle } = await import("./server-bundle");
       if (args.includes("--compile")) await buildServerBundle({ root, config, manifest, target: "bun" });
       if (target === "edge") await buildServerBundle({ root, config, manifest, target: "edge" });
+    }
+    if (target === "cloudflare") {
+      const { buildCloudflare } = await import("./cloudflare");
+      const out = flagValue(args, "out");
+      await buildCloudflare({ root, config, manifest, outDir: out ? resolve(root, out) : undefined });
     }
     break;
   }
@@ -214,6 +219,7 @@ switch (cmd) {
   optz build          production build into dist/
                       --compile       also dist/server, a single executable
                       --target edge   also dist/edge/worker.js (Workers, Deno, Vercel Edge)
+                      --target cloudflare  also dist/cloudflare, a Cloudflare Pages project (--out <dir>)
   optz start          serve the build (PORT/HOST env vars override optz.config.ts)
                       --workers N|auto       run N worker processes (SO_REUSEPORT on Linux)
                       --native-static [all|auto|false]  Bun static route dispatch mode

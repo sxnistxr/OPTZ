@@ -86,7 +86,21 @@ micro-caching for proxied APIs). The deploy regenerates and reloads it when it c
 |---|---|---|
 | Single executable | `optz build --compile` → `dist/server` | copy one file and run it; sharp is used if it can be found |
 | Edge worker | `optz build --target edge` → `dist/edge/` | `npx wrangler deploy` from there (Cloudflare), or Deno Deploy / Vercel Edge |
+| Cloudflare Pages | `optz build --target cloudflare` → `dist/cloudflare/` | `npx wrangler pages deploy` from there |
 | Static host | `optz export` → `dist/static` | no server features |
+
+### Cloudflare Pages
+
+`optz build --target cloudflare` writes a Pages project to `dist/cloudflare` (or `--out <dir>`):
+the edge worker as `public/_worker.js`, the hashed assets next to it, and a `wrangler.toml`.
+Pages serves `/assets/*` from its CDN with immutable caching and never wakes the worker for them.
+Built social images (`/_optz/og/*`) go the same way when the app sends every one of them the same
+headers, middleware included. If they differ, the worker keeps serving them.
+Every other request goes to the worker, which has the built pages in memory and answers with the
+same headers as the optz server, middleware included. The worker doesn't embed the files that Pages serves, so it
+stays smaller, and the build warns when it passes Cloudflare's size limits (3 MB compressed on
+Workers Free, 10 MB on Workers Paid). Pages has no Cron Triggers: `app/scheduled.ts` needs
+`--target edge` on a Worker.
 
 ## Deploying a full-stack application
 
