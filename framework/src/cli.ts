@@ -2,7 +2,8 @@
 // optz <command>
 //   dev            develop with live reload (http://127.0.0.1:3001)
 //   build          production build into dist/ (--compile: also a single executable,
-//                  --target edge: also an edge worker)
+//                  --target edge: also an edge worker, --target vercel [--out dir]: also a
+//                  Vercel Build Output API directory, default .vercel/output)
 //   start          serve dist/ (PORT and HOST env vars override optz.config.ts)
 //   export         static site in dist/static for any static host (no server features)
 //   check          generate route types and type-check the project (tsc)
@@ -12,7 +13,7 @@
 //   mcp            an MCP server (stdio) with this project's tools, for coding agents
 //   agents [--only claude,codex,cursor,vscode,gemini]   write AGENTS.md, skills and MCP configs
 import { existsSync, watch } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import type { Subprocess } from "bun";
 import { needsProductionRespawn } from "./jsx-mode";
 import { resolveConfig, type Config, type ResolvedConfig } from "./types";
@@ -72,6 +73,14 @@ switch (cmd) {
       const { buildServerBundle } = await import("./server-bundle");
       if (args.includes("--compile")) await buildServerBundle({ root, config, manifest, target: "bun" });
       if (target === "edge") await buildServerBundle({ root, config, manifest, target: "edge" });
+    }
+    if (target === "vercel") {
+      const { buildVercel } = await import("./vercel");
+      const r = await buildVercel({ root, config, manifest, outDir: flagValue(args, "out") });
+      console.log(`optz: vercel output in ${relative(root, r.outDir) || "."} (${r.pages} pages, ${r.prerenderedApis} prerendered APIs, ${r.functionModules} function modules${r.catchAll ? ", other paths to the function" : ""})`);
+    } else if (target && target !== "edge") {
+      console.error(`optz: unknown build target "${target}" (edge or vercel)`);
+      process.exit(1);
     }
     break;
   }
