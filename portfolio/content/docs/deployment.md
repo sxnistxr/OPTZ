@@ -86,8 +86,15 @@ micro-caching for proxied APIs). The deploy regenerates and reloads it when it c
 |---|---|---|
 | Single executable | `optz build --compile` → `dist/server` | copy one file and run it; sharp is used if it can be found |
 | Edge worker | `optz build --target edge` → `dist/edge/` | `npx wrangler deploy` from there (Cloudflare), or Deno Deploy / Vercel Edge |
+| Vercel | `optz build --target vercel` → `.vercel/output` | `vercel deploy --prebuilt`, or set it as the project's build command. Static files go to Vercel's CDN with the headers your middleware sets; API routes, actions, MCP and per-request pages run in one Node.js function. `--out dir` picks another output directory |
 | Cloudflare Pages | `optz build --target cloudflare` → `dist/cloudflare/` | `npx wrangler pages deploy` from there |
 | Static host | `optz export` → `dist/static` | no server features |
+
+### Vercel
+
+`optz build --target vercel` writes a [Build Output API](https://vercel.com/docs/build-output-api/v3) directory. It asks the app's own request handler, middleware included, what it answers for every built page and file, and gives the CDN copy the same headers. A page your middleware refuses or redirects for an anonymous visitor (a 403 for a members-only page, say) is never put on the CDN: the function answers it, with the middleware deciding. Static copies can't vary per visitor, so middleware that personalises a static page needs that page to render per request.
+
+If the app has per-request or ISR pages, every path the CDN doesn't have goes to the function. ISR state lives in each function instance's memory, so each new instance starts cold.
 
 ### Cloudflare Pages
 
@@ -115,5 +122,6 @@ Local SQLite and file storage are not edge-worker adapters.
 
 - Logs: `journalctl -u optz -u optz-web -f`
 - Restart: `sudo systemctl restart optz optz-web`
+- Restarts don't drop requests: on SIGTERM (or Ctrl-C), `optz start` stops taking new connections and finishes the requests in flight and any `after()`, `waitUntil()` and ISR work before it exits, for up to `server.shutdownTimeout` seconds (default 10). A second signal exits at once.
 - Memory per connection on the box: `bash /srv/optz/ops/vps-mem.sh`
 - Restore a backup: `ops/RESTORE.md`

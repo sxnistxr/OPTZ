@@ -99,7 +99,7 @@ async function processImage(req: Request, url: URL, { root, config, files }: Ctx
   if (src.startsWith("/") && !src.startsWith("//")) {
     const f = files.get(src.split("?")[0]);
     if (!f) return bad("image not found", 404);
-    input = f.body;
+    input = f.file ? new Uint8Array(await f.file.arrayBuffer()) : f.body;
     srcType = f.type;
     srcTag = f.etag;
   } else {

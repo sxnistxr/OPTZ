@@ -1,5 +1,6 @@
 // Public types for route modules, API routes, middleware and config.
 import type { ComponentType, ReactNode } from "react";
+import type { CacheStore } from "./cache-store";
 
 export type Params = Record<string, string>;
 
@@ -371,6 +372,10 @@ export interface Config {
     maxBytes?: number;
     /** Applied to dynamic pages and API GETs that don't set `cache`. Default none. */
     default?: RouteCache;
+    /** Keeps ISR pages and cached responses across restarts and instances: `diskStore()` or
+     *  `redisStore()` from optz/cache, or your own. Memory stays in front of it. Default none
+     *  (memory only). */
+    store?: CacheStore;
   };
 
   server?: {
@@ -394,6 +399,10 @@ export interface Config {
      *  `"auto"` (default) uses it for uncompressed assets and simple static routes.
      *  `"all"` also includes compressed and regenerating routes. `false` uses OPTZ dispatch. */
     nativeStatic?: "auto" | "all" | false;
+    /** On SIGTERM or SIGINT, `optz start` stops taking connections and waits this many seconds
+     *  for requests in flight and pending `after()`, `waitUntil()` and ISR work before exiting.
+     *  A second signal exits at once. Default 10. */
+    shutdownTimeout?: number;
   };
 }
 
@@ -426,7 +435,7 @@ export interface ResolvedConfig extends Config {
   images: NonNullable<Config["images"]> & { sizes: number[]; formats: Array<"avif" | "webp">; quality: number; cacheMB: number };
   client: Required<NonNullable<Config["client"]>>;
   features: Required<NonNullable<Config["features"]>>;
-  cache: { maxEntries: number; maxBytes: number; default?: RouteCache };
+  cache: { maxEntries: number; maxBytes: number; default?: RouteCache; store?: CacheStore };
   server: Required<NonNullable<Config["server"]>>;
 }
 
@@ -440,6 +449,6 @@ export function resolveConfig(c: Config = {}): ResolvedConfig {
     client: { mode: "islands", navigation: true, prefetch: true, runtime: "react", speculation: true, ...c.client },
     features: { middleware: true, dynamic: true, api: true, cache: true, dynamicCompression: true, etag: true, requestLog: false, streaming: true, actions: true, images: true, mcp: true, ...c.features },
     cache: { maxEntries: 500, maxBytes: 32 << 20, ...c.cache },
-    server: { idleTimeout: 30, maxRequestBodySize: 1 << 20, cdnMaxAge: 0, trustProxy: false, workers: 1, nativeStatic: "auto", ...c.server },
+    server: { idleTimeout: 30, maxRequestBodySize: 1 << 20, cdnMaxAge: 0, trustProxy: false, workers: 1, nativeStatic: "auto", shutdownTimeout: 10, ...c.server },
   };
 }

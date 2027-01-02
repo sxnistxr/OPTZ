@@ -11,6 +11,7 @@ import { readBody } from "./body";
 import { selectEncoding } from "./encoding";
 import { BOUND_FIELD, tagModule } from "./actions-runtime";
 import { cacheControl, privateResponse, ResponseCache } from "./cache";
+import { changeTags, MAX_STORE_TTL_MS, pathTags, userTag } from "./cache-store";
 import { als, clearDataCaches, inStore, inStoreSync, newStore, trackRequest, type AppServices, type RequestStore } from "./context";
 import { apiStaticPath, htmlPath, type Manifest, type ManifestRoute, type ManifestSlot } from "./manifest";
 import { compilePattern, dataPath, fillDestination, inScope, matchRoute, matchSegments, safeDecode } from "./match";
@@ -28,10 +29,14 @@ export interface Platform {
   hash?(data: Uint8Array | string): string;
   gzip?(data: Uint8Array): Uint8Array;
   brotli?(data: Uint8Array): Uint8Array;
+  /** Dev only: the error overlay page for a render error (the Bun dev server provides it). */
+  devErrorPage?(error: unknown, build: number): Promise<Response>;
   /** The image optimizer behind /_optz/image (needs a native image library). */
   images?(req: Request, url: URL, files: Map<string, StaticEntry>): Promise<Response>;
   /** Renders an Open Graph image component to PNG. */
   og?(mod: unknown, props: Record<string, unknown>): Promise<Uint8Array>;
+  /** Compresses a streamed response, flushing after every chunk so streaming still works. */
+  compressStream?(body: ReadableStream<Uint8Array>, encoding: "br" | "gzip"): ReadableStream<Uint8Array>;
 }
 
 export interface AppOptions {
@@ -43,6 +48,9 @@ export interface AppOptions {
   dev?: boolean;
   /** `optz build`: render static pages and shells instead of serving them from `files`. */
   prerender?: boolean;
+  /** Where after(), waitUntil() and ISR work go when the request's platform doesn't pass its
+   *  own waitUntil (the Bun server tracks them so a shutdown can wait). */
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
 /** What the platform passes per request: edge workers' bindings and waitUntil(). */
@@ -172,7 +180,7 @@ export function pickLocale(header: string | null, locales: string[]): string | u
  * Create the shared Bun/edge request handler from registered routes and platform services.
  * Built pages are served from memory; routes needing rendering load their modules on demand.
  */
-export async function createApp({ manifest, config, files, platform, middleware = [], dev, prerender }: AppOptions): Promise<App> {
+export async function createApp({ manifest, config, files, platform, middleware = [], dev, prerender, waitUntil: defaultWaitUntil }: AppOptions): Promise<App> {
   const F = config.features;
   const matchPage = createRouteMatcher(manifest.routes);
   // <Image> rendered on the server offers the widths the optimizer produces.
@@ -187,12 +195,20 @@ export async function createApp({ manifest, config, files, platform, middleware 
     draft: init.draft,
     revalidated: false,
     env: init.env,
-    waitUntil: init.waitUntil,
+    waitUntil: init.waitUntil ?? defaultWaitUntil,
   });
   /** Serve built files (production) rather than rendering (dev, build). */
   const live = !dev && !prerender;
   const hash = platform.hash ?? fnv;
-  const cache = F.cache && !prerender ? new ResponseCache(config.cache.maxEntries, config.cache.maxBytes, { hash, gzip: platform.gzip, brotli: platform.brotli }) : null;
+  // The second cache level (config.cache.store): production only. Keys for responses carry the
+  // build, so a deploy never serves what older code rendered; ISR entries record it instead.
+  const store = live ? config.cache.store : undefined;
+  const storeError = (e: unknown) => console.error("optz: cache store:", e);
+  const responseTags = (key: string, rc: RouteCache) => [...pathTags(key.split("\n")[0].split("?")[0]), ...(rc.tags ?? []).map(userTag)];
+  const cache = F.cache && !prerender
+    ? new ResponseCache(config.cache.maxEntries, config.cache.maxBytes, { hash, gzip: platform.gzip, brotli: platform.brotli },
+      store ? { store, namespace: `rc:${manifest.builtAt}:`, tags: responseTags, onError: storeError } : undefined)
+    : null;
   const modules = new PageModules((file) => platform.load(file), prerender);
   // Loaded on first use: a fully static site never pays for React's server renderer.
   let renderMod: Promise<typeof import("./render")> | undefined;
@@ -483,6 +499,9 @@ export async function createApp({ manifest, config, files, platform, middleware 
       cache?.invalidate((_k, rc) => !!rc.tags?.includes(tag));
     }
     clearDataCaches(change.tags, services);
+    // Every process that hears of a change drops it from the store too: deleting twice is cheap,
+    // and it also clears a render that another instance stored just before it heard.
+    if (store) void store.deleteTags(changeTags(change)).catch(storeError);
   }
 
   // ---- revalidation beyond this process: peers and the CDN ----
@@ -553,14 +572,85 @@ export async function createApp({ manifest, config, files, platform, middleware 
   };
 
   function isStale(path: string, r: ManifestRoute): boolean {
+    // Not yet compared with the store in this process: the synchronous paths hand it to one that
+    // can wait for restore().
+    if (store && !restored.has(path)) return true;
     if (r.revalidate === undefined && revision === 0) return false;
     const rendered = renderedAt.get(path);
     if (r.revalidate !== undefined && Date.now() - (rendered?.time ?? manifest.builtAt) > r.revalidate * 1000) return true;
-    const lastRevision = rendered?.revision ?? 0;
+    return changedSince(path, r, rendered?.revision ?? 0);
+  }
+
+  /** Whether a revalidatePath/revalidateTag since `lastRevision` covers this page. */
+  function changedSince(path: string, r: ManifestRoute, lastRevision: number): boolean {
     if (floor > lastRevision || (pathStamps.get(path) ?? 0) > lastRevision) return true;
     for (const [prefix, at] of prefixStamps) if (at > lastRevision && path.startsWith(prefix)) return true;
     for (const tag of r.tags ?? []) if ((tagStamps.get(tag) ?? 0) > lastRevision) return true;
     return false;
+  }
+
+  // ---- ISR in the store ----------------------------------------------------------------------
+  // A regenerated page (HTML and data together) or prerendered API response is written under
+  // isr:<path>, marked with the build it belongs to. The first request for a built path in a new
+  // process reads it back, so a restart serves the latest render instead of the build's.
+  type IsrMeta = { builtAt: number; kind: "page"; split: number } | { builtAt: number; kind: "api"; type: string; headers: Record<string, string> };
+  const restored = new Set<string>();
+  const restoring = new Map<string, Promise<void>>();
+  const isrKey = (path: string) => "isr:" + path;
+  const isrTags = (path: string, r: ManifestRoute) => [...pathTags(path), ...(r.tags ?? []).map(userTag)];
+
+  function installApi(publicPath: string, r: ManifestRoute, body: Uint8Array, type: string, headers: Record<string, string>) {
+    const entry = { ...entryOf(body, type, headers["cache-control"] ?? "no-cache"), headers };
+    files.set(apiStaticPath(publicPath), entry);
+    if (live) staticFast.set(publicPath, { entry, foldedEntry: withFolded(entry), route: r });
+  }
+
+  function installPage(publicPath: string, r: ManifestRoute, html: Uint8Array, data: Uint8Array) {
+    const page = { ...entryOf(html, "text/html; charset=utf-8", htmlCache), headers: pageHeadersFor(publicPath) };
+    // Publish the two representations together, with no asynchronous work between them.
+    files.set(htmlPath(publicPath), page);
+    files.set(dataPath(publicPath), entryOf(data, "application/json", "no-cache"));
+    if (live) staticFast.set(publicPath, { entry: page, foldedEntry: withFolded(page), route: r });
+  }
+
+  /** Once per path and process: the store's render, if it's newer than what's here. */
+  function restore(path: string, r: ManifestRoute): Promise<void> | undefined {
+    if (!store || restored.has(path)) return undefined;
+    let running = restoring.get(path);
+    if (!running) {
+      running = (async () => {
+        try {
+          const stored = await store.get(isrKey(path));
+          const meta = stored?.meta as IsrMeta | undefined;
+          // A render from another build, or one this process made meanwhile, wins over it.
+          if (!stored || meta?.builtAt !== manifest.builtAt || renderedAt.has(path)) return;
+          if (meta.kind === "page" && r.kind === "page" && meta.split <= stored.body.length) {
+            installPage(path, r, stored.body.slice(0, meta.split), stored.body.slice(meta.split));
+          } else if (meta.kind === "api" && r.kind === "api") {
+            installApi(path, r, stored.body, meta.type, meta.headers);
+          } else return;
+          // Revision 0: a change this process has already heard of still makes it stale.
+          renderedAt.set(path, { time: stored.storedAt, revision: 0 });
+        } catch (e) {
+          storeError(e);
+        } finally {
+          restored.add(path);
+          restoring.delete(path);
+        }
+      })();
+      restoring.set(path, running);
+    }
+    return running;
+  }
+
+  /** After a regeneration: keep it, unless a change since it started already made it stale. */
+  async function persist(path: string, r: ManifestRoute, started: { time: number; revision: number }, body: Uint8Array, meta: IsrMeta) {
+    if (!store || changedSince(path, r, started.revision)) return;
+    try {
+      await store.set(isrKey(path), { body, storedAt: started.time, meta }, { ttlMs: MAX_STORE_TTL_MS, tags: isrTags(path, r) });
+    } catch (e) {
+      storeError(e);
+    }
   }
 
   const entryOf = (body: Uint8Array, type: string, cacheHeader: string): StaticEntry => {
@@ -583,42 +673,46 @@ export async function createApp({ manifest, config, files, platform, middleware 
     const ctx = anonymous(trigger.url, publicPath);
     // Its own request store, too: headers() and cookies() in the loader see the anonymous request.
     const task = als.run(appStore({ request: ctx.request, url: ctx.url, locals: ctx.locals, locale, draft: false, env: s.env, waitUntil: s.waitUntil }), () => (async () => {
+      // A render in the store may already be fresh enough.
+      if (store && !restored.has(publicPath)) {
+        await restore(publicPath, r);
+        if (!isStale(publicPath, r)) return;
+      }
       if (r.kind === "api") {
         const mod = await modules.load<Record<string, unknown>>(r.file);
         const res = await (mod.GET as (c: ApiContext) => Promise<Response>)({ ...ctx, params });
         if (res.status !== 200) return;
         if (als.getStore()!.setCookies?.length) throw new Error("Prerendered API responses must not set cookies");
         const headers = prerenderHeaders(res.headers);
-        const entry = { ...entryOf(new Uint8Array(await res.arrayBuffer()), res.headers.get("content-type") ?? "application/json", headers["cache-control"] ?? "no-cache"), headers };
-        files.set(apiStaticPath(publicPath), entry);
+        const body = new Uint8Array(await res.arrayBuffer());
+        const type = res.headers.get("content-type") ?? "application/json";
+        installApi(publicPath, r, body, type, headers);
         renderedAt.set(publicPath, started);
-        if (live) {
-          const sf: StaticFastEntry = { entry, foldedEntry: withFolded(entry), route: r };
-          staticFast.set(publicPath, sf);
-        }
+        await persist(publicPath, r, started, body, { builtAt: manifest.builtAt, kind: "api", type, headers });
       } else {
         const { renderPage, headTags } = renderResolved ?? (await render());
         const input = await renderInput(r, ctx, publicPath, inner, params, locale);
+        let published: { html: Uint8Array; data: Uint8Array } | undefined;
         await input.publication.publish(async () => {
           const out = await renderPage(input, assets(r), config);
           if (out.kind === "notFound") {
             files.delete(htmlPath(publicPath));
             files.delete(dataPath(publicPath));
             staticFast.delete(publicPath);
+            if (store) await store.delete([isrKey(publicPath)]).catch(storeError);
           }
           if (out.kind !== "page" || out.status !== 200) return;
           const payload = JSON.stringify({ ...out.payload, headHtml: headTags(out.payload.head, config, publicPath, localeInfo(locale)), lang: locale ?? config.lang });
-          const page = { ...entryOf(encoder.encode(out.html), "text/html; charset=utf-8", htmlCache), headers: pageHeadersFor(publicPath) };
-          const data = entryOf(encoder.encode(payload), "application/json", "no-cache");
-          // Publish the two representations together, with no asynchronous work between them.
-          files.set(htmlPath(publicPath), page);
-          files.set(dataPath(publicPath), data);
+          published = { html: encoder.encode(out.html), data: encoder.encode(payload) };
+          installPage(publicPath, r, published.html, published.data);
           renderedAt.set(publicPath, started);
-          if (live) {
-            const sf: StaticFastEntry = { entry: page, foldedEntry: withFolded(page), route: r };
-            staticFast.set(publicPath, sf);
-          }
         });
+        if (published) {
+          const body = new Uint8Array(published.html.length + published.data.length);
+          body.set(published.html);
+          body.set(published.data, published.html.length);
+          await persist(publicPath, r, started, body, { builtAt: manifest.builtAt, kind: "page", split: published.html.length });
+        }
       }
     })()
       .catch((e) => console.error(`optz: regenerating ${publicPath} failed (serving the previous version):`, e))
@@ -747,6 +841,20 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return new Response(body, { status, headers: h });
   }
 
+  /** Streamed pages are compressed on the fly (br, else gzip) with a flush per chunk. A client
+   *  that accepts neither still gets the stream as is: streaming never answers 406. */
+  function compressStreamed(req: Request, res: Response): Response {
+    if (!F.dynamicCompression || !platform.compressStream || !res.body || req.method === "HEAD" || res.headers.has("content-encoding")) return res;
+    const encoding = selectEncoding(req.headers.get("accept-encoding"), true, true);
+    const vary = res.headers.get("vary");
+    if (!vary || !/(^|,)\s*accept-encoding\s*(,|$)/i.test(vary)) res.headers.set("Vary", vary ? `${vary}, Accept-Encoding` : "Accept-Encoding");
+    if (encoding !== "br" && encoding !== "gzip") return res;
+    const out = new Response(platform.compressStream(res.body, encoding), { status: res.status, statusText: res.statusText, headers: res.headers });
+    out.headers.set("Content-Encoding", encoding);
+    out.headers.delete("Content-Length");
+    return out;
+  }
+
   async function finish(out: Rendered, ctx: MiddlewareContext, extra?: Record<string, string>): Promise<Response> {
     if (out.kind === "redirect") return out.response;
     if (out.kind === "notFound") return notFound(ctx);
@@ -810,6 +918,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     s.locale = locale;
     const m = matchPage(inner);
     if (live && !draft) {
+      if (store && m && files.has(p)) await restore(target, m.route);
       const f = files.get(p);
       if (f) {
         if (m && isStale(target, m.route)) regenerate(ctx, s, m.route, target, inner, m.params, locale);
@@ -1138,6 +1247,8 @@ export async function createApp({ manifest, config, files, platform, middleware 
 
     // Direct O(1) static page / prerendered API hit in production.
     if (live && !s.draft && isGetHead) {
+      const known = staticFast.get(p);
+      if (store && known) await restore(p, known.route);
       const sf = staticFast.get(p);
       if (sf) {
         if (isStale(p, sf.route)) {
@@ -1160,6 +1271,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     if (r.kind === "api") {
       if (!F.api) return notFound(ctx);
       if (r.prerendered && isGetHead && live) {
+        if (store) await restore(p, r);
         const f = files.get(apiStaticPath(p)) ?? files.get(manifest.apiStatic?.[p]?.file ?? "");
         if (f) {
           if (isStale(p, r)) regenerate(ctx, s, r, p, inner, m.params, locale);
@@ -1184,6 +1296,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
 
     const draft = s.draft;
     if (live && !draft && r.render === "static") {
+      if (store && files.has(htmlPath(p))) await restore(p, r);
       const f = files.get(htmlPath(p));
       if (f) {
         if (isStale(p, r)) regenerate(ctx, s, r, p, inner, m.params, locale);
@@ -1291,10 +1404,11 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return [...urls.values()];
   }
 
-  function errorResponse(req: Request, p: string, e: unknown): Response {
+  function errorResponse(req: Request, p: string, e: unknown): Response | Promise<Response> {
     console.error(`optz: ${req.method} ${p}:`, e);
-    const msg = dev ? `<pre>${String((e as Error)?.stack ?? e).replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`)}</pre>` : "<h1>Internal server error</h1>";
-    return new Response(`<!doctype html><meta charset="utf-8"><title>Error</title>${msg}`, { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    // Dev: the error overlay (file, line, source and stack), live until the next build.
+    if (dev && platform.devErrorPage) return platform.devErrorPage(e, manifest.builtAt);
+    return new Response("<!doctype html><meta charset=\"utf-8\"><title>Error</title><h1>Internal server error</h1>", { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 
   const run = (ctx: MiddlewareContext, s: RequestStore, finish?: () => Promise<Response>): Promise<Response> => {
@@ -1398,6 +1512,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
           res.headers.delete(NONCE);
           withNonce(res, nonce);
         }
+        res = compressStreamed(req, res);
       }
       if (hasHeaderRules) {
         for (let i = 0; i < headerRules.length; i++) {
@@ -1466,7 +1581,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
         let url: URL | undefined;
         const context: ApiContext = { request: req, params: match.params, locals, get url() { return url ??= new URL(rawUrl); } };
         const store: RequestStore = {
-          services, request: req, locals, draft: false, revalidated: false,
+          services, request: req, locals, draft: false, revalidated: false, waitUntil: defaultWaitUntil,
           get url() { return context.url; },
         };
         const finalize = (res: Response) => credentialResponse(hasFoldedHeaders ? setFoldedHeaders(new Response(res.body, res)) : res, headers);

@@ -28,7 +28,7 @@ bun framework/src/cli.ts create apps/my-app   # a starter that shows the basics
 cd apps/my-app && bun install
 bun run dev      # http://127.0.0.1:3001, updates in place on save (Fast Refresh for islands)
 bun run check    # generate route types + type-check everything
-bun run build    # dist/   (--compile: also a single executable; --target edge: also a worker)
+bun run build    # dist/   (--compile: also a single executable; --target edge: also a worker; --target vercel: also .vercel/output)
 bun run start    # production server (PORT/HOST env vars override the config)
 optz nginx       # nginx config generated from optz.config.ts
 optz export      # static site only, for any static host
@@ -402,6 +402,30 @@ revalidation: {
 With `server.cdnMaxAge` set, pages carry `Cache-Tag` and `Surrogate-Key` headers
 (`optz-path:<path>` and the page's tags), so a purge reaches exactly the pages that changed.
 
+## Keeping the cache across restarts
+
+Regenerated ISR pages and the response cache live in each process's memory, so a restart, a
+deploy or a new instance starts from the build's pages and renders everything again. A store keeps
+them:
+
+```ts
+import { diskStore } from "optz/cache";
+export default defineConfig({
+  cache: { store: diskStore() },   // .optz/cache/data, 256 MB; or diskStore({ dir, maxBytes })
+});
+```
+
+- `diskStore()` is one file per entry, shared by the workers on a host. `redisStore()` uses Bun's
+  built-in Redis client (`REDIS_URL`, or `{ url, prefix }`) and is shared by every instance.
+  `memoryStore()` is for tests. Any object with `get`, `set`, `delete` and `deleteTags` works.
+- Memory stays in front: the store is read once per path on a cold miss and written after a
+  render, never on a warm hit.
+- `revalidatePath` and `revalidateTag` drop entries from the store too, so an instance that starts
+  later doesn't bring an old render back. Keep `revalidation.peers` for instances that are running.
+- A new build ignores what an older build stored. Responses whose own `Vary` header names a header
+  the route's `cache.vary` doesn't list stay in memory only.
+- If the store fails, OPTZ logs it and carries on from memory.
+
 ## Testing an app
 
 ```ts
@@ -419,6 +443,7 @@ await app.post("/api/notes", { text: "hi" });                         // JSON bo
 | Bun server | `optz build && optz start` | the fastest option; `optz nginx` for the proxy in front |
 | Single executable | `optz build --compile` | `dist/server`: one file with the runtime, code, pages and assets (~105 MB) |
 | Edge worker | `optz build --target edge` | `dist/edge/worker.js` + `wrangler.toml`: Cloudflare Workers, Deno Deploy, Vercel Edge |
+| Vercel | `optz build --target vercel` | `.vercel/output` (Build Output API v3): pages and assets on the CDN with the headers middleware gives them, everything that runs code in one Node.js function |
 | Cloudflare Pages | `optz build --target cloudflare` | `dist/cloudflare/`: `public/_worker.js`, the assets and `wrangler.toml`, for `npx wrangler pages deploy` |
 | Static site | `optz export` | `dist/static` for any static host (no server features) |
 
@@ -447,6 +472,7 @@ Every option is typed and documented on hover in `optz.config.ts`. The ones that
 | `features.dynamicCompression`, `etag` | on | gzip and 304s for dynamic responses |
 | `features.requestLog` | off | one log line per request |
 | `cache.maxEntries` / `maxBytes` / `default` | 500 / 32 MB / none | response cache bounds, and a default for routes without `cache` |
+| `cache.store` | none | keeps ISR pages and cached responses across restarts (`diskStore()`, `redisStore()` from `optz/cache`) |
 | `server.idleTimeout` / `maxRequestBodySize` | 30 s / 1 MB | connection and body limits |
 | `server.cdnMaxAge` | 0 | seconds a CDN may cache HTML pages (`s-maxage`, then `stale-while-revalidate`); browsers still revalidate |
 | `proxy[prefix]` | | `{ target, strip, bypassMiddleware, timeoutMs, maxBodySize, cacheSeconds }`: the target's path is kept; middleware runs unless `bypassMiddleware` (then `optz nginx` routes it without Bun) |

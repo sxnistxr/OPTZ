@@ -10,7 +10,7 @@ import { brotliCompress, constants as zc, gzip } from "node:zlib";
 import { availableParallelism } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { cp, readFile, writeFile } from "node:fs/promises";
+import { copyFile, cp, readFile, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative, win32 } from "node:path";
 import type { BunPlugin } from "bun";
 import { writeTypes } from "./codegen";
@@ -127,18 +127,40 @@ function preactAlias(root: string): BunPlugin {
 
 const TEXT = /\.(html|js|mjs|css|json|svg|txt|xml|map)$/;
 
-async function precompress(dir: string) {
+/** Writes .gz (level 9) and .br (quality 11) next to every text file. Files whose bytes match
+ *  the previous build (`previous`, the dist/static being replaced) reuse its compressed copies,
+ *  so an unchanged file costs a read and a compare instead of a brotli 11 pass. */
+export async function precompress(dir: string, previous?: string): Promise<{ compressed: number; reused: number }> {
   const files = walk(dir).filter((f) => TEXT.test(f));
-  if (files.length === 0) return;
+  const counts = { compressed: 0, reused: 0 };
+  if (files.length === 0) return counts;
   const concurrency = Math.max(4, Math.min(16, availableParallelism()));
   await runPool(files, concurrency, async (f) => {
     const buf = await readFile(f);
     if (buf.length < 512) return;
+    if (previous && (await reuseCompressed(f, buf, join(previous, relative(dir, f))))) {
+      counts.reused++;
+      return;
+    }
     await settle(
       gzipAsync(buf, { level: 9 }).then((gz) => writeFile(`${f}.gz`, gz)),
       brotliAsync(buf, { params: { [zc.BROTLI_PARAM_QUALITY]: 11, [zc.BROTLI_PARAM_SIZE_HINT]: buf.length } }).then((br) => writeFile(`${f}.br`, br)),
     );
+    counts.compressed++;
   });
+  return counts;
+}
+
+async function reuseCompressed(f: string, buf: Buffer, old: string): Promise<boolean> {
+  try {
+    if (!existsSync(`${old}.br`) || !existsSync(`${old}.gz`)) return false;
+    if (!buf.equals(await readFile(old))) return false;
+    await settle(copyFile(`${old}.gz`, `${f}.gz`), copyFile(`${old}.br`, `${f}.br`));
+    return true;
+  } catch {
+    // A copy that failed halfway is overwritten by compressing afresh.
+    return false;
+  }
 }
 
 const FRAMEWORK_CSS =
@@ -536,7 +558,8 @@ export async function build({ root, config, dev, exportOnly }: BuildOptions): Pr
       appendFileSync(join(staticDir, "_redirects"), redirects.map(([from, r]) => `${from} ${r.location} ${r.status === 308 ? 301 : r.status === 307 ? 302 : r.status}`).join("\n") + "\n");
       console.log(`optz: ${redirects.length} redirect${redirects.length === 1 ? "" : "s"} as forwarding pages and _redirects:\n${redirects.map(([f, r]) => `  ${f} -> ${r.location} (${r.status})`).join("\n")}`);
     }
-    await precompress(staticDir);
+    const reuse = out !== final && existsSync(join(final, "static")) ? join(final, "static") : undefined;
+    await precompress(staticDir, reuse);
     // ISR starts aging when the completed build can be published.
     manifest.builtAt = Date.now();
   }

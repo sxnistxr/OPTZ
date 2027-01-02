@@ -5,6 +5,7 @@
 //   - hot-swaps the code of mounted islands whose chunk changed (React Fast Refresh: their
 //     state survives),
 //   - re-renders the page's server HTML in place, keeping islands mounted.
+// A failed build is shown over the page (the dev error overlay) until the next one succeeds.
 // SPA mode, or anything that can't be patched, falls back to a reload.
 
 export interface DevCtx {
@@ -65,6 +66,17 @@ async function apply(ctx: DevCtx, prev: Hello, next: Hello) {
   console.info(`optz: updated in place${hot.length ? ` (hot: ${hot.join(", ")})` : ""}`);
 }
 
+/** A failed build, drawn over the page in a shadow root so the page (and its state) stays. The
+ *  server escapes everything in `html`. */
+function showBuildError(data: { html: string; style: string }) {
+  hideBuildError();
+  const host = document.createElement("optz-dev-overlay");
+  const shadow = host.attachShadow({ mode: "open" });
+  shadow.innerHTML = `<style>${data.style}</style>${data.html}`;
+  document.documentElement.append(host);
+}
+const hideBuildError = () => document.querySelectorAll("optz-dev-overlay").forEach((el) => el.remove());
+
 export function connect(ctx: DevCtx) {
   const loaded = bootBuild();
   let last: Hello | null = null;
@@ -73,6 +85,7 @@ export function connect(ctx: DevCtx) {
     const es = new EventSource("/_optz/dev/events");
     es.addEventListener("hello", (e) => {
       const h = JSON.parse((e as MessageEvent).data) as Hello;
+      hideBuildError();
       const prev = last;
       last = h;
       // First contact: nothing to do if the page came from this very build.
@@ -83,6 +96,7 @@ export function connect(ctx: DevCtx) {
       if (h.build !== prev.build) queue = queue.then(() => apply(ctx, prev, h));
     });
     es.addEventListener("reload", () => location.reload());
+    es.addEventListener("build-error", (e) => showBuildError(JSON.parse((e as MessageEvent).data)));
     es.onerror = () => {
       es.close();
       setTimeout(open, 250);

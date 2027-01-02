@@ -2,7 +2,9 @@
 // optz <command>
 //   dev            develop with live reload (http://127.0.0.1:3001)
 //   build          production build into dist/ (--compile: also a single executable,
-//                  --target edge: also an edge worker, --target cloudflare: a Pages project)
+//                  --target edge: also an edge worker, --target vercel [--out dir]: also a
+//                  Vercel Build Output API directory, default .vercel/output,
+//                  --target cloudflare [--out dir]: a Pages project, default dist/cloudflare)
 //   start          serve dist/ (PORT and HOST env vars override optz.config.ts)
 //   export         static site in dist/static for any static host (no server features)
 //   check          generate route types and type-check the project (tsc)
@@ -12,14 +14,17 @@
 //   mcp            an MCP server (stdio) with this project's tools, for coding agents
 //   agents [--only claude,codex,cursor,vscode,gemini]   write AGENTS.md, skills and MCP configs
 import { existsSync, watch } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import type { Subprocess } from "bun";
+import { needsProductionRespawn } from "./jsx-mode";
 import { resolveConfig, type Config, type ResolvedConfig } from "./types";
 
 const root = process.cwd();
 const [cmd, ...args] = process.argv.slice(2);
 // Bun chooses the JSX transform at startup. React must see the same mode as the transpiler.
-if ((cmd === "build" || cmd === "export" || cmd === "start") && process.env.NODE_ENV === undefined) {
+// For `start`, when tsconfig pins "jsx": "react-jsx" the transform is already the production
+// one, so this process serves directly; otherwise it re-runs itself with NODE_ENV=production.
+if (needsProductionRespawn(cmd, process.env, root)) {
   const child = Bun.spawn([process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
     cwd: root,
     stdio: ["inherit", "inherit", "inherit"],
@@ -70,10 +75,17 @@ switch (cmd) {
       if (args.includes("--compile")) await buildServerBundle({ root, config, manifest, target: "bun" });
       if (target === "edge") await buildServerBundle({ root, config, manifest, target: "edge" });
     }
-    if (target === "cloudflare") {
+    if (target === "vercel") {
+      const { buildVercel } = await import("./vercel");
+      const r = await buildVercel({ root, config, manifest, outDir: flagValue(args, "out") });
+      console.log(`optz: vercel output in ${relative(root, r.outDir) || "."} (${r.pages} pages, ${r.prerenderedApis} prerendered APIs, ${r.functionModules} function modules${r.catchAll ? ", other paths to the function" : ""})`);
+    } else if (target === "cloudflare") {
       const { buildCloudflare } = await import("./cloudflare");
       const out = flagValue(args, "out");
       await buildCloudflare({ root, config, manifest, outDir: out ? resolve(root, out) : undefined });
+    } else if (target && target !== "edge") {
+      console.error(`optz: unknown build target "${target}" (edge, vercel or cloudflare)`);
+      process.exit(1);
     }
     break;
   }
@@ -150,12 +162,18 @@ switch (cmd) {
     const { build } = await import("./build");
     const { serve } = await import("./server");
     const config = await loadConfig();
+    const port = Number(process.env.PORT ?? config.port ?? 3001);
     try {
       await build({ root, config, dev: true });
     } catch (e) {
       console.error("optz: build failed:\n", e);
+      // The browser shows the error until the next save rebuilds.
+      const [{ serveBuildError }, { toOverlayError }] = await Promise.all([import("./dev"), import("./dev-overlay")]);
+      const server = serveBuildError(toOverlayError(e, root, "build"), { port, hostname: process.env.HOST ?? config.hostname ?? "127.0.0.1" });
+      console.log(`optz: showing the build error on http://${server.hostname}:${server.port}`);
+      break;
     }
-    await serve({ root, config, dev: true, port: Number(process.env.PORT ?? config.port ?? 3001) });
+    await serve({ root, config, dev: true, port });
     break;
   }
   case "dev": {
