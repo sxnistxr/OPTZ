@@ -132,7 +132,9 @@ export async function serve({ root, config, dev, port, hostname, reusePort }: Se
   const manifest: Manifest = parseManifest(readFileSync(join(out, "manifest.json"), "utf8"));
   if (manifest.mode === "islands") registerIslandLoader(root);
   const files = loadStatic(join(out, "static"));
-  const app = await createApp({ manifest, config, files, platform: bunPlatform(root, config), middleware: await loadMiddleware(root, config), dev });
+  // after(), waitUntil() and ISR regenerations, so a shutdown can wait for them.
+  const background = backgroundWork();
+  const app = await createApp({ manifest, config, files, platform: bunPlatform(root, config), middleware: await loadMiddleware(root, config), dev, waitUntil: dev ? undefined : background.platform.waitUntil });
   const dv = dev ? await import("./dev") : null;
   const fetch = dv
     ? (req: Request) => {
@@ -152,7 +154,10 @@ export async function serve({ root, config, dev, port, hostname, reusePort }: Se
     routes: app.nativeRoutes,
     fetch,
   });
-  if (!dev) linkWorkerRevalidation(app);
+  if (!dev) {
+    linkWorkerRevalidation(app);
+    onShutdownSignal(() => drain(server, background, config.server.shutdownTimeout * 1000));
+  }
 
   const feats = Object.entries(config.features).filter(([, value]) => value).map(([key]) => key).join(", ");
   const nativeCount = Object.keys(app.nativeRoutes ?? {}).length;
@@ -160,6 +165,59 @@ export async function serve({ root, config, dev, port, hostname, reusePort }: Se
   const workerTag = process.env.OPTZ_WORKER_ID ? ` [worker ${process.env.OPTZ_WORKER_ID}]` : "";
   console.log(`optz: ${dev ? "dev server" : "serving"}${workerTag} on http://${server.hostname}:${server.port} (${files.size} files in memory${nativeTag}, ${manifest.routes.length} routes, ${manifest.mode}; features: ${feats})`);
   return { server, cache: app.cache, app };
+}
+
+export interface BackgroundWork {
+  /** The app's default waitUntil(): background work registers here. */
+  platform: { waitUntil(p: Promise<unknown>): void };
+  pending: Set<Promise<unknown>>;
+}
+
+export function backgroundWork(): BackgroundWork {
+  const pending = new Set<Promise<unknown>>();
+  return {
+    pending,
+    platform: {
+      waitUntil(p) {
+        const tracked = p.then(() => {}, () => {}).finally(() => pending.delete(tracked));
+        pending.add(tracked);
+      },
+    },
+  };
+}
+
+/** Stops taking connections, then waits for requests in flight and background work, up to
+ *  `timeoutMs`. Connections still open after that are closed. */
+export async function drain(server: { stop(closeActiveConnections?: boolean): Promise<void> | void; pendingRequests: number }, background: BackgroundWork, timeoutMs: number): Promise<"drained" | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => { timer = setTimeout(resolve, timeoutMs, "timeout"); });
+  const settled = (async () => {
+    await server.stop(false);
+    // Background work can start more (an after() that revalidates): wait until none is left.
+    while (background.pending.size) await Promise.all([...background.pending]);
+    return "drained" as const;
+  })();
+  const result = await Promise.race([settled, timeout]);
+  clearTimeout(timer);
+  if (result === "timeout") void server.stop(true);
+  return result;
+}
+
+/** SIGTERM/SIGINT: run `shutdown` once and exit; a second signal exits at once. */
+function onShutdownSignal(shutdown: () => Promise<"drained" | "timeout">) {
+  let stopping = false;
+  const handler = (signal: NodeJS.Signals) => {
+    if (stopping) process.exit(1);
+    stopping = true;
+    const worker = process.env.OPTZ_WORKER_ID ? ` [worker ${process.env.OPTZ_WORKER_ID}]` : "";
+    console.log(`optz: ${signal}${worker}, finishing requests in flight`);
+    void shutdown().then((result) => {
+      if (result === "timeout") console.error(`optz${worker}: shutdown timed out; closing what was still open`);
+      process.exit(0);
+    });
+  };
+  process.on("SIGTERM", handler);
+  process.on("SIGINT", handler);
 }
 
 export interface ServeClusterOptions {
@@ -187,5 +245,6 @@ export async function serveCluster({ root, config, workers, port, hostname }: Se
     port: port ?? Number(process.env.PORT ?? config.port ?? 3001),
     host: hostname ?? process.env.HOST ?? config.hostname ?? "127.0.0.1",
     nativeStatic: config.server.nativeStatic,
+    shutdownTimeoutMs: config.server.shutdownTimeout * 1000,
   });
 }

@@ -42,10 +42,12 @@ interface WorkerOptions {
   port: number;
   host: string;
   nativeStatic: "auto" | "all" | false;
+  /** How long workers get to finish after SIGTERM before they're killed. Default 10 s. */
+  shutdownTimeoutMs?: number;
 }
 
 /** Supervise the CLI and standalone server workers with the same port and restart rules. */
-export function startWorkers({ command, cwd, count, port, host, nativeStatic }: WorkerOptions) {
+export function startWorkers({ command, cwd, count, port, host, nativeStatic, shutdownTimeoutMs = 10_000 }: WorkerOptions) {
   const lastPort = sharesWorkerPort ? port : port + count - 1;
   if (!Number.isInteger(port) || port < 1 || lastPort > 65535) {
     throw new RangeError("optz: workers require a fixed port, and all worker ports must be between 1 and 65535");
@@ -62,10 +64,17 @@ export function startWorkers({ command, cwd, count, port, host, nativeStatic }: 
     process.off("SIGTERM", stop);
     for (const restart of restarts) clearTimeout(restart);
     restarts.clear();
-    for (const child of children.values()) {
-      try { child.kill(); } catch {}
+    // SIGTERM lets each worker finish its requests; one still running after the timeout is killed.
+    const running = [...children.values()];
+    for (const child of running) {
+      try { child.kill("SIGTERM"); } catch {}
     }
     children.clear();
+    if (running.length) {
+      const force = setTimeout(() => { for (const child of running) { try { child.kill("SIGKILL"); } catch {} } }, shutdownTimeoutMs + 2000);
+      force.unref?.();
+      void Promise.all(running.map((child) => child.exited)).then(() => clearTimeout(force));
+    }
   };
 
   const spawn = (index: number, delay = 200) => {

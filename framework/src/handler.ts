@@ -45,6 +45,9 @@ export interface AppOptions {
   dev?: boolean;
   /** `optz build`: render static pages and shells instead of serving them from `files`. */
   prerender?: boolean;
+  /** Where after(), waitUntil() and ISR work go when the request's platform doesn't pass its
+   *  own waitUntil (the Bun server tracks them so a shutdown can wait). */
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
 /** What the platform passes per request: edge workers' bindings and waitUntil(). */
@@ -174,7 +177,7 @@ export function pickLocale(header: string | null, locales: string[]): string | u
  * Create the shared Bun/edge request handler from registered routes and platform services.
  * Built pages are served from memory; routes needing rendering load their modules on demand.
  */
-export async function createApp({ manifest, config, files, platform, middleware = [], dev, prerender }: AppOptions): Promise<App> {
+export async function createApp({ manifest, config, files, platform, middleware = [], dev, prerender, waitUntil: defaultWaitUntil }: AppOptions): Promise<App> {
   const F = config.features;
   const matchPage = createRouteMatcher(manifest.routes);
   // <Image> rendered on the server offers the widths the optimizer produces.
@@ -189,7 +192,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
     draft: init.draft,
     revalidated: false,
     env: init.env,
-    waitUntil: init.waitUntil,
+    waitUntil: init.waitUntil ?? defaultWaitUntil,
   });
   /** Serve built files (production) rather than rendering (dev, build). */
   const live = !dev && !prerender;
@@ -1483,7 +1486,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
         let url: URL | undefined;
         const context: ApiContext = { request: req, params: match.params, locals, get url() { return url ??= new URL(rawUrl); } };
         const store: RequestStore = {
-          services, request: req, locals, draft: false, revalidated: false,
+          services, request: req, locals, draft: false, revalidated: false, waitUntil: defaultWaitUntil,
           get url() { return context.url; },
         };
         const finalize = (res: Response) => credentialResponse(hasFoldedHeaders ? setFoldedHeaders(new Response(res.body, res)) : res, headers);

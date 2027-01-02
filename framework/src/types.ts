@@ -394,6 +394,10 @@ export interface Config {
      *  `"auto"` (default) uses it for uncompressed assets and simple static routes.
      *  `"all"` also includes compressed and regenerating routes. `false` uses OPTZ dispatch. */
     nativeStatic?: "auto" | "all" | false;
+    /** On SIGTERM or SIGINT, `optz start` stops taking connections and waits this many seconds
+     *  for requests in flight and pending `after()`, `waitUntil()` and ISR work before exiting.
+     *  A second signal exits at once. Default 10. */
+    shutdownTimeout?: number;
   };
 }
 
@@ -440,6 +444,6 @@ export function resolveConfig(c: Config = {}): ResolvedConfig {
     client: { mode: "islands", navigation: true, prefetch: true, runtime: "react", speculation: true, ...c.client },
     features: { middleware: true, dynamic: true, api: true, cache: true, dynamicCompression: true, etag: true, requestLog: false, streaming: true, actions: true, images: true, mcp: true, ...c.features },
     cache: { maxEntries: 500, maxBytes: 32 << 20, ...c.cache },
-    server: { idleTimeout: 30, maxRequestBodySize: 1 << 20, cdnMaxAge: 0, trustProxy: false, workers: 1, nativeStatic: "auto", ...c.server },
+    server: { idleTimeout: 30, maxRequestBodySize: 1 << 20, cdnMaxAge: 0, trustProxy: false, workers: 1, nativeStatic: "auto", shutdownTimeout: 10, ...c.server },
   };
 }
