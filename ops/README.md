@@ -14,7 +14,6 @@ for. Everything needed to run it as a real service lives here.
 | `backup/optz-backup.{py,service,timer}` | Hourly online snapshot backup, `integrity_check` on every copy, gzip + sha256, keeps 24 hourly + 14 daily; the unit fails loudly if verification fails |
 | `journald/optz.conf` | Caps journal disk use at 200 MB |
 | `RESTORE.md` | Step-by-step restore |
-| `migrate-autodeploy.py`, `autodeploy/` | One-time migration to CI-gated SSH deployment, isolated builds and rollback; see `autodeploy/README.md` |
 | `runner/` | Optional SSH-only, unprivileged allowlisted tasks; see runner/README.md |
 
 ## Reviewed deployment
