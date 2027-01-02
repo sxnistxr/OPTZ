@@ -28,6 +28,8 @@ export interface Platform {
   hash?(data: Uint8Array | string): string;
   gzip?(data: Uint8Array): Uint8Array;
   brotli?(data: Uint8Array): Uint8Array;
+  /** Dev only: the error overlay page for a render error (the Bun dev server provides it). */
+  devErrorPage?(error: unknown, build: number): Promise<Response>;
   /** The image optimizer behind /_optz/image (needs a native image library). */
   images?(req: Request, url: URL, files: Map<string, StaticEntry>): Promise<Response>;
   /** Renders an Open Graph image component to PNG. */
@@ -1310,10 +1312,11 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return [...urls.values()];
   }
 
-  function errorResponse(req: Request, p: string, e: unknown): Response {
+  function errorResponse(req: Request, p: string, e: unknown): Response | Promise<Response> {
     console.error(`optz: ${req.method} ${p}:`, e);
-    const msg = dev ? `<pre>${String((e as Error)?.stack ?? e).replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`)}</pre>` : "<h1>Internal server error</h1>";
-    return new Response(`<!doctype html><meta charset="utf-8"><title>Error</title>${msg}`, { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    // Dev: the error overlay (file, line, source and stack), live until the next build.
+    if (dev && platform.devErrorPage) return platform.devErrorPage(e, manifest.builtAt);
+    return new Response("<!doctype html><meta charset=\"utf-8\"><title>Error</title><h1>Internal server error</h1>", { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 
   const run = (ctx: MiddlewareContext, s: RequestStore, finish?: () => Promise<Response>): Promise<Response> => {
