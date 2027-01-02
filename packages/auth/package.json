@@ -1,6 +1,6 @@
 {
   "name": "@sxnistxr/optz-auth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Optional, secure authentication for OPTZ on Bun and SQLite",
   "type": "module",
   "license": "MIT",
@@ -21,8 +21,8 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "better-auth": "1.7.14",
-    "@better-auth/passkey": "1.7.14"
+    "better-auth": "1.7.16",
+    "@better-auth/passkey": "1.7.16"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",
