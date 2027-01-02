@@ -13,6 +13,10 @@ import { linkWorkerRevalidation, resolveWorkerCount, startWorkers } from "./work
 
 export { resolveWorkerCount };
 
+/** Files above this size (and without compressed copies) stay on disk. */
+export const MEMORY_FILE_LIMIT = 1 << 20;
+const EMPTY = new Uint8Array(0);
+
 export function loadStatic(dir: string): Map<string, StaticEntry> {
   const map = new Map<string, StaticEntry>();
   const walk = (d: string) => {
@@ -30,6 +34,16 @@ export function loadStatic(dir: string): Map<string, StaticEntry> {
       }
       if (e.name.endsWith(".gz") || e.name.endsWith(".br")) continue;
       const url = "/" + relative(dir, f).split("\\").join("/");
+      const hasCompressed = names.has(`${e.name}.br`) || names.has(`${e.name}.gz`);
+      if (!hasCompressed) {
+        // Large files (video, archives, big images) are served from disk: holding them in
+        // memory costs their size per process, and Bun sends them with sendfile anyway.
+        const { size, mtimeMs } = statSync(f);
+        if (size > MEMORY_FILE_LIMIT) {
+          map.set(url, { body: EMPTY, file: Bun.file(f), type: typeOf(f), etag: `"${size.toString(36)}-${Math.trunc(mtimeMs).toString(36)}"`, cache: cacheFor(url) });
+          continue;
+        }
+      }
       const body = readFileSnapshot(f).body;
       map.set(url, {
         body,
