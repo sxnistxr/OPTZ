@@ -8,7 +8,7 @@
 //     they get what an anonymous GET gets.)
 //   - Everything that has to run code (live API routes, MCP, actions, dynamic and ISR pages)
 //     goes to one bundled Node.js function backed by the same handler (`createApp`).
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { codeLiteral } from "./code-literal";
