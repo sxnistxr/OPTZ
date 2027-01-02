@@ -3,7 +3,8 @@
 //   dev            develop with live reload (http://127.0.0.1:3001)
 //   build          production build into dist/ (--compile: also a single executable,
 //                  --target edge: also an edge worker, --target vercel [--out dir]: also a
-//                  Vercel Build Output API directory, default .vercel/output)
+//                  Vercel Build Output API directory, default .vercel/output,
+//                  --target cloudflare [--out dir]: a Pages project, default dist/cloudflare)
 //   start          serve dist/ (PORT and HOST env vars override optz.config.ts)
 //   export         static site in dist/static for any static host (no server features)
 //   check          generate route types and type-check the project (tsc)
@@ -78,8 +79,12 @@ switch (cmd) {
       const { buildVercel } = await import("./vercel");
       const r = await buildVercel({ root, config, manifest, outDir: flagValue(args, "out") });
       console.log(`optz: vercel output in ${relative(root, r.outDir) || "."} (${r.pages} pages, ${r.prerenderedApis} prerendered APIs, ${r.functionModules} function modules${r.catchAll ? ", other paths to the function" : ""})`);
+    } else if (target === "cloudflare") {
+      const { buildCloudflare } = await import("./cloudflare");
+      const out = flagValue(args, "out");
+      await buildCloudflare({ root, config, manifest, outDir: out ? resolve(root, out) : undefined });
     } else if (target && target !== "edge") {
-      console.error(`optz: unknown build target "${target}" (edge or vercel)`);
+      console.error(`optz: unknown build target "${target}" (edge, vercel or cloudflare)`);
       process.exit(1);
     }
     break;
@@ -232,6 +237,7 @@ switch (cmd) {
   optz build          production build into dist/
                       --compile       also dist/server, a single executable
                       --target edge   also dist/edge/worker.js (Workers, Deno, Vercel Edge)
+                      --target cloudflare  also dist/cloudflare, a Cloudflare Pages project (--out <dir>)
   optz start          serve the build (PORT/HOST env vars override optz.config.ts)
                       --workers N|auto       run N worker processes (SO_REUSEPORT on Linux)
                       --native-static [all|auto|false]  Bun static route dispatch mode

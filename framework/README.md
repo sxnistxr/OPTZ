@@ -444,6 +444,7 @@ await app.post("/api/notes", { text: "hi" });                         // JSON bo
 | Single executable | `optz build --compile` | `dist/server`: one file with the runtime, code, pages and assets (~105 MB) |
 | Edge worker | `optz build --target edge` | `dist/edge/worker.js` + `wrangler.toml`: Cloudflare Workers, Deno Deploy, Vercel Edge |
 | Vercel | `optz build --target vercel` | `.vercel/output` (Build Output API v3): pages and assets on the CDN with the headers middleware gives them, everything that runs code in one Node.js function |
+| Cloudflare Pages | `optz build --target cloudflare` | `dist/cloudflare/`: `public/_worker.js`, the assets and `wrangler.toml`, for `npx wrangler pages deploy` |
 | Static site | `optz export` | `dist/static` for any static host (no server features) |
 
 On edge workers, `fetch(request, env, ctx)` gets the platform's bindings: read them with

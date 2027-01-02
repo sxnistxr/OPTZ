@@ -13,7 +13,7 @@ import { codeLiteral } from "./code-literal";
 // access after startup. Image optimization needs native code: without it, images are served
 // unchanged. Open Graph images of static pages are prebuilt; others need the Bun server.
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import type { BunPlugin } from "bun";
 import type { Manifest } from "./manifest";
 import { islandBuildPlugin } from "./plugin";
@@ -25,6 +25,10 @@ export interface ServerBundleOptions {
   config: ResolvedConfig;
   manifest: Manifest;
   target: "bun" | "edge";
+  /** Edge only: write the worker here instead of dist/edge/worker.js, with no wrangler.toml. */
+  outFile?: string;
+  /** Which built files to embed, by URL. Default all. */
+  embed?: (url: string) => boolean;
 }
 
 function walk(dir: string): string[] {
@@ -61,7 +65,7 @@ function serverModules(root: string, m: Manifest): string[] {
   return [...files];
 }
 
-export async function buildServerBundle({ root, config, manifest, target }: ServerBundleOptions): Promise<string> {
+export async function buildServerBundle({ root, config, manifest, target, outFile, embed }: ServerBundleOptions): Promise<string> {
   const t0 = performance.now();
   const gen = join(root, ".optz/gen/server");
   mkdirSync(gen, { recursive: true });
@@ -73,7 +77,7 @@ export async function buildServerBundle({ root, config, manifest, target }: Serv
   // ---- static files ----
   const staticDir = join(root, "dist/static");
   const staticUrl = (file: string) => "/" + relative(staticDir, file).replaceAll("\\", "/");
-  const files = walk(staticDir).filter((f) => !f.endsWith(".gz") && !f.endsWith(".br"));
+  const files = walk(staticDir).filter((f) => !f.endsWith(".gz") && !f.endsWith(".br") && (!embed || embed(staticUrl(f))));
   let staticSrc: string;
   if (target === "bun") {
     // Embedded in the executable; read once at startup.
@@ -211,7 +215,7 @@ ${loaders}
   // Server bundles get the real "use server" modules (stubs are for browsers).
   const plugins: BunPlugin[] = [islandBuildPlugin(root)];
   const executable = process.platform === "win32" ? "server.exe" : "server";
-  const out = target === "bun" ? join(root, "dist", executable) : join(root, "dist/edge/worker.js");
+  const out = target === "bun" ? join(root, "dist", executable) : (outFile ?? join(root, "dist/edge/worker.js"));
   const result = await Bun.build({
     entrypoints: [entryFile],
     target: target === "bun" ? "bun" : "browser",
@@ -222,10 +226,10 @@ ${loaders}
     external: target === "edge" ? ["node:*", "sharp", "satori", "@resvg/resvg-js"] : ["sharp", "satori", "@resvg/resvg-js"],
     define: { "process.env.NODE_ENV": codeLiteral("production") },
     plugins,
-    ...(target === "bun" ? { compile: { outfile: out } } : { outdir: join(root, "dist/edge"), naming: "worker.js" }),
+    ...(target === "bun" ? { compile: { outfile: out } } : { outdir: dirname(out), naming: basename(out) }),
   } as Parameters<typeof Bun.build>[0]);
   if (!result.success) throw new AggregateError(result.logs, "server bundle failed");
-  if (target === "edge") {
+  if (target === "edge" && !outFile) {
     writeFileSync(
       join(root, "dist/edge/wrangler.toml"),
       `# Deploy with: npx wrangler deploy (from dist/edge)\nname = "${(config.site?.url && new URL(config.site.url).hostname.replace(/\./g, "-")) || "optz-app"}"\nmain = "worker.js"\ncompatibility_date = "2026-09-01"\n# The request context uses AsyncLocalStorage: explicit, so older compatibility dates work too.\ncompatibility_flags = ["nodejs_als"]\n${existsSync(join(root, "app/scheduled.ts")) || existsSync(join(root, "app/scheduled.js")) ? '\n# app/scheduled.ts runs on these Cron Triggers (edit them).\n[triggers]\ncrons = ["0 * * * *"]\n' : ""}`,

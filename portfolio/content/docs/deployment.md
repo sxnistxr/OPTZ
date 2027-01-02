@@ -87,6 +87,7 @@ micro-caching for proxied APIs). The deploy regenerates and reloads it when it c
 | Single executable | `optz build --compile` → `dist/server` | copy one file and run it; sharp is used if it can be found |
 | Edge worker | `optz build --target edge` → `dist/edge/` | `npx wrangler deploy` from there (Cloudflare), or Deno Deploy / Vercel Edge |
 | Vercel | `optz build --target vercel` → `.vercel/output` | `vercel deploy --prebuilt`, or set it as the project's build command. Static files go to Vercel's CDN with the headers your middleware sets; API routes, actions, MCP and per-request pages run in one Node.js function. `--out dir` picks another output directory |
+| Cloudflare Pages | `optz build --target cloudflare` → `dist/cloudflare/` | `npx wrangler pages deploy` from there |
 | Static host | `optz export` → `dist/static` | no server features |
 
 ### Vercel
@@ -94,6 +95,19 @@ micro-caching for proxied APIs). The deploy regenerates and reloads it when it c
 `optz build --target vercel` writes a [Build Output API](https://vercel.com/docs/build-output-api/v3) directory. It asks the app's own request handler, middleware included, what it answers for every built page and file, and gives the CDN copy the same headers. A page your middleware refuses or redirects for an anonymous visitor (a 403 for a members-only page, say) is never put on the CDN: the function answers it, with the middleware deciding. Static copies can't vary per visitor, so middleware that personalises a static page needs that page to render per request.
 
 If the app has per-request or ISR pages, every path the CDN doesn't have goes to the function. ISR state lives in each function instance's memory, so each new instance starts cold.
+
+### Cloudflare Pages
+
+`optz build --target cloudflare` writes a Pages project to `dist/cloudflare` (or `--out <dir>`):
+the edge worker as `public/_worker.js`, the hashed assets next to it, and a `wrangler.toml`.
+Pages serves `/assets/*` from its CDN with immutable caching and never wakes the worker for them.
+Built social images (`/_optz/og/*`) go the same way when the app sends every one of them the same
+headers, middleware included. If they differ, the worker keeps serving them.
+Every other request goes to the worker, which has the built pages in memory and answers with the
+same headers as the optz server, middleware included. The worker doesn't embed the files that Pages serves, so it
+stays smaller, and the build warns when it passes Cloudflare's size limits (3 MB compressed on
+Workers Free, 10 MB on Workers Paid). Pages has no Cron Triggers: `app/scheduled.ts` needs
+`--target edge` on a Worker.
 
 ## Deploying a full-stack application
 
