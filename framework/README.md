@@ -28,7 +28,7 @@ bun framework/src/cli.ts create apps/my-app   # a starter that shows the basics
 cd apps/my-app && bun install
 bun run dev      # http://127.0.0.1:3001, updates in place on save (Fast Refresh for islands)
 bun run check    # generate route types + type-check everything
-bun run build    # dist/   (--compile: also a single executable; --target edge: also a worker; --target vercel: also .vercel/output)
+bun run build    # dist/   (--compile: also a single executable; --target edge: also a worker; --target vercel: also .vercel/output; --target netlify or cloudflare: dist/netlify, dist/cloudflare)
 bun run start    # production server (PORT/HOST env vars override the config)
 optz nginx       # nginx config generated from optz.config.ts
 optz export      # static site only, for any static host
@@ -444,6 +444,7 @@ await app.post("/api/notes", { text: "hi" });                         // JSON bo
 | Single executable | `optz build --compile` | `dist/server`: one file with the runtime, code, pages and assets (~105 MB) |
 | Edge worker | `optz build --target edge` | `dist/edge/worker.js` + `wrangler.toml`: Cloudflare Workers, Deno Deploy, Vercel Edge |
 | Vercel | `optz build --target vercel` | `.vercel/output` (Build Output API v3): pages and assets on the CDN with the headers middleware gives them, everything that runs code in one Node.js function |
+| Netlify | `optz build --target netlify` | `dist/netlify/`: built files on Netlify's CDN with the headers middleware gives them, everything else in one function that runs the edge worker, for `npx netlify deploy --prod` |
 | Cloudflare Pages | `optz build --target cloudflare` | `dist/cloudflare/`: `public/_worker.js`, the assets and `wrangler.toml`, for `npx wrangler pages deploy` |
 | Static site | `optz export` | `dist/static` for any static host (no server features) |
 
