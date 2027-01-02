@@ -94,7 +94,7 @@ micro-caching for proxied APIs). The deploy regenerates and reloads it when it c
 
 `optz build --target vercel` writes a [Build Output API](https://vercel.com/docs/build-output-api/v3) directory. It asks the app's own request handler, middleware included, what it answers for every built page and file, and gives the CDN copy the same headers. A page your middleware refuses or redirects for an anonymous visitor (a 403 for a members-only page, say) is never put on the CDN: the function answers it, with the middleware deciding. Static copies can't vary per visitor, so middleware that personalises a static page needs that page to render per request.
 
-If the app has per-request or ISR pages, every path the CDN doesn't have goes to the function. ISR state lives in each function instance's memory, so each new instance starts cold.
+If the app has per-request or ISR pages, every path the CDN doesn't have goes to the function. ISR pages (and pages or APIs with `tags`) stay off the CDN so that they can regenerate: the function serves them. Each function instance keeps its renders in memory, so a new one starts from the build's copy unless `cache.store` (for example `redisStore()` from `optz/cache`) shares them.
 
 ### Cloudflare Pages
 
