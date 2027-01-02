@@ -1,6 +1,7 @@
 // In-memory LRU for cacheable pages, data and API responses. Cold requests coalesce
 // only when their inputs agree. Warm requests use the configured and observed Vary fields.
 import { BodyLimitError, readBody } from "./body";
+import { MAX_STORE_TTL_MS, type CacheStore } from "./cache-store";
 import { selectEncoding } from "./encoding";
 import { fnv } from "./static";
 import type { RouteCache } from "./types";
@@ -54,6 +55,16 @@ interface VariantGroup {
   keys: Set<string>;
 }
 
+/** A second level behind the memory map: read on a cold miss, written after a fill. */
+export interface PersistOptions {
+  store: CacheStore;
+  /** Put in front of every store key (OPTZ ties it to the build). */
+  namespace: string;
+  /** Store tags for an entry, so revalidatePath/revalidateTag reach it. */
+  tags: (key: string, rc: RouteCache) => string[];
+  onError?: (error: unknown) => void;
+}
+
 export interface CacheStats {
   hits: number;
   stale: number;
@@ -94,12 +105,19 @@ export class ResponseCache {
   private generation = 0;
   private bytes = 0;
   readonly stats: CacheStats = { hits: 0, stale: 0, misses: 0, entries: 0, bytes: 0 };
+  private writes = new Set<Promise<unknown>>();
 
   constructor(
     private maxEntries: number,
     private maxBytes: number,
     private z: Compressors = {},
+    private persist?: PersistOptions,
   ) {}
+
+  /** Resolves once the store writes started so far have finished. */
+  async flush(): Promise<void> {
+    while (this.writes.size) await Promise.all(this.writes);
+  }
 
   /** Drops matching entries and lets the next request start a new render. */
   invalidate(drop: (key: string, rc: RouteCache) => boolean) {
@@ -156,7 +174,7 @@ export class ResponseCache {
         // One background refresh per stored entry: clients that share this entry share its refresh,
         // whatever other request headers they send.
         const pendingKey = "\0swr\0" + lookupKey;
-        if (!this.inflight.has(pendingKey)) this.fill(req, key, base, pendingKey, rc, produce);
+        if (!this.inflight.has(pendingKey)) this.fill(req, key, base, pendingKey, rc, produce, false);
         return respond(hit, req, headers, elapsed);
       }
     }
@@ -166,15 +184,15 @@ export class ResponseCache {
     const running = this.inflight.get(pendingKey);
     if (running) {
       const result = await running.promise;
-      return result instanceof Response ? produce() : respond(result, req, headers);
+      return result instanceof Response ? produce() : respond(result, req, headers, Date.now() - result.storedAt);
     }
     const result = await this.fill(req, key, base, pendingKey, rc, produce).promise;
-    return result instanceof Response ? result : respond(result, req, headers);
+    return result instanceof Response ? result : respond(result, req, headers, Date.now() - result.storedAt);
   }
 
-  private fill(req: Request, key: string, base: string, pendingKey: string, rc: RouteCache, produce: () => Promise<Response>): Inflight {
+  private fill(req: Request, key: string, base: string, pendingKey: string, rc: RouteCache, produce: () => Promise<Response>, cold = true): Inflight {
     const generation = this.generation;
-    const promise = this.buildEntry(req, key, base, rc, produce, generation).finally(() => {
+    const promise = this.buildEntry(req, key, base, rc, produce, generation, cold).finally(() => {
       if (this.inflight.get(pendingKey)?.promise === promise) this.inflight.delete(pendingKey);
     });
     const running = { key, rc, promise };
@@ -183,7 +201,60 @@ export class ResponseCache {
     return running;
   }
 
-  private async buildEntry(req: Request, key: string, base: string, rc: RouteCache, produce: () => Promise<Response>, generation: number): Promise<Entry | Response> {
+  /** An entry another process (or this one, before a restart) rendered, if it's still usable. */
+  private async fromStore(key: string, base: string, rc: RouteCache, generation: number): Promise<Entry | undefined> {
+    const persist = this.persist!;
+    let stored;
+    try {
+      stored = await persist.store.get(persist.namespace + base);
+    } catch (error) {
+      persist.onError?.(error);
+      return undefined;
+    }
+    if (!stored) return undefined;
+    const meta = stored.meta as { headers?: [string, string][]; vary?: string } | undefined;
+    const elapsed = Date.now() - stored.storedAt;
+    if (!Array.isArray(meta?.headers) || elapsed < 0 || elapsed >= (rc.maxAge + (rc.staleWhileRevalidate ?? 0)) * 1000) return undefined;
+    const body = stored.body;
+    const contentType = meta.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1] ?? "";
+    const compress = body.length > 512 && COMPRESSIBLE.test(contentType);
+    const gz = compress ? this.z.gzip?.(body) : undefined;
+    const br = compress ? this.z.brotli?.(body) : undefined;
+    const entry: Entry = {
+      key, headers: meta.headers, body, gz, br, rc,
+      etag: `"${(this.z.hash ?? fnv)(body)}"`,
+      storedAt: stored.storedAt,
+      maxAgeMs: rc.maxAge * 1000,
+      swrMs: (rc.staleWhileRevalidate ?? 0) * 1000,
+      cacheControlStr: cacheControl(rc),
+      varyStr: meta.vary ?? "Accept-Encoding",
+      bytes: body.length + (gz?.length ?? 0) + (br?.length ?? 0) + base.length,
+      cachedAgeSec: -1,
+    };
+    if (generation !== this.generation || this.variants.has(base) || entry.bytes >= this.maxBytes / 4) return undefined;
+    this.store(base, entry);
+    return entry;
+  }
+
+  private write(base: string, entry: Entry) {
+    const persist = this.persist!;
+    const task = persist.store
+      .set(persist.namespace + base, { body: entry.body, storedAt: entry.storedAt, meta: { headers: entry.headers, vary: entry.varyStr } }, {
+        ttlMs: Math.min(entry.maxAgeMs + entry.swrMs, MAX_STORE_TTL_MS),
+        tags: persist.tags(entry.key, entry.rc),
+      })
+      .catch((error) => persist.onError?.(error))
+      .finally(() => this.writes.delete(task));
+    this.writes.add(task);
+  }
+
+  private async buildEntry(req: Request, key: string, base: string, rc: RouteCache, produce: () => Promise<Response>, generation: number, cold: boolean): Promise<Entry | Response> {
+    // Cold misses only: a stale-while-revalidate refresh has to render. A learned variant group
+    // means this base is keyed by more headers than the store knows.
+    if (cold && this.persist && !this.variants.has(base)) {
+      const stored = await this.fromStore(key, base, rc, generation);
+      if (stored) return stored;
+    }
     const res = await produce();
     const vary = (res.headers.get("vary") ?? "").toLowerCase().split(",")
       .map((name) => name.trim()).filter((name) => name && name !== "accept-encoding");
@@ -244,6 +315,9 @@ export class ResponseCache {
       }
       entry.variant = group;
       this.store(storeKey, entry);
+      // Only entries keyed by the route's own `vary` go to the store: a fresh process can't know
+      // the extra headers a response's Vary taught this one.
+      if (this.persist && storeKey === base) this.write(base, entry);
     }
     return entry;
   }

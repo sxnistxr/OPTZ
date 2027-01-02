@@ -402,6 +402,30 @@ revalidation: {
 With `server.cdnMaxAge` set, pages carry `Cache-Tag` and `Surrogate-Key` headers
 (`optz-path:<path>` and the page's tags), so a purge reaches exactly the pages that changed.
 
+## Keeping the cache across restarts
+
+Regenerated ISR pages and the response cache live in each process's memory, so a restart, a
+deploy or a new instance starts from the build's pages and renders everything again. A store keeps
+them:
+
+```ts
+import { diskStore } from "optz/cache";
+export default defineConfig({
+  cache: { store: diskStore() },   // .optz/cache/data, 256 MB; or diskStore({ dir, maxBytes })
+});
+```
+
+- `diskStore()` is one file per entry, shared by the workers on a host. `redisStore()` uses Bun's
+  built-in Redis client (`REDIS_URL`, or `{ url, prefix }`) and is shared by every instance.
+  `memoryStore()` is for tests. Any object with `get`, `set`, `delete` and `deleteTags` works.
+- Memory stays in front: the store is read once per path on a cold miss and written after a
+  render, never on a warm hit.
+- `revalidatePath` and `revalidateTag` drop entries from the store too, so an instance that starts
+  later doesn't bring an old render back. Keep `revalidation.peers` for instances that are running.
+- A new build ignores what an older build stored. Responses whose own `Vary` header names a header
+  the route's `cache.vary` doesn't list stay in memory only.
+- If the store fails, OPTZ logs it and carries on from memory.
+
 ## Testing an app
 
 ```ts
@@ -447,6 +471,7 @@ Every option is typed and documented on hover in `optz.config.ts`. The ones that
 | `features.dynamicCompression`, `etag` | on | gzip and 304s for dynamic responses |
 | `features.requestLog` | off | one log line per request |
 | `cache.maxEntries` / `maxBytes` / `default` | 500 / 32 MB / none | response cache bounds, and a default for routes without `cache` |
+| `cache.store` | none | keeps ISR pages and cached responses across restarts (`diskStore()`, `redisStore()` from `optz/cache`) |
 | `server.idleTimeout` / `maxRequestBodySize` | 30 s / 1 MB | connection and body limits |
 | `server.cdnMaxAge` | 0 | seconds a CDN may cache HTML pages (`s-maxage`, then `stale-while-revalidate`); browsers still revalidate |
 | `proxy[prefix]` | | `{ target, strip, bypassMiddleware, timeoutMs, maxBodySize, cacheSeconds }`: the target's path is kept; middleware runs unless `bypassMiddleware` (then `optz nginx` routes it without Bun) |

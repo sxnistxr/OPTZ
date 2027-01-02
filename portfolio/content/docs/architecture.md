@@ -114,6 +114,11 @@ a per-response nonce that the handler adds to your Content-Security-Policy after
    and bytes, stale-while-revalidate, concurrent misses share one render, tags.
 4. **nginx**: `optz nginx` adds `s-maxage`-aware proxying and per-prefix micro-caching.
 
+With `cache.store` set (`diskStore()` or `redisStore()` from `optz/cache`), layers 2 and 3 also
+keep what they render in that store. A process reads it once per path before serving a built
+copy, so a restart or a new instance picks up the latest render instead of starting cold.
+`revalidatePath` and `revalidateTag` delete from the store as well as from memory.
+
 ## Server Actions
 
 At build time, every module under `app/` that starts with `"use server"` gets an id. Browser

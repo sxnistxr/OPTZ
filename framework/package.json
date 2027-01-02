@@ -52,6 +52,7 @@
     "./mcp": "./src/mcp.ts",
     "./dialog": "./src/dialog.tsx",
     "./cdn": "./src/cdn.ts",
+    "./cache": "./src/cache-api.ts",
     "./test": "./src/testing.ts",
     "./sessions": "./src/sessions.ts",
     "./forms": "./src/forms.ts",
