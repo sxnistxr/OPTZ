@@ -19,7 +19,8 @@ for (const importer of [satori, opentype]) {
 const local = join(root, "node_modules");
 if (!existsSync(local)) {
   const installed = dirname(dirname(Bun.resolveSync("satori/package.json", root)));
-  symlinkSync(installed, local, "dir");
+  // Windows needs admin rights or Developer Mode for directory symlinks; a junction needs neither.
+  symlinkSync(installed, local, process.platform === "win32" ? "junction" : "dir");
 }
 if (!existsSync(join(local, "satori/package.json"))) throw new Error("Install Satori before packing the OG dependency snapshot");
 console.log("OG dependencies ok: Satori and OpenType resolve patched fflate 0.7.5");
