@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { codeLiteral } from "./code-literal";
 import { createApp } from "./handler";
 import { outDirFor, type Manifest, type ManifestRoute } from "./manifest";
+import { regenerable } from "./regenerable";
 import type { Segment } from "./match";
 import { bunPlatform, loadMiddleware, loadStatic } from "./server";
 import type { ResolvedConfig } from "./types";
@@ -35,7 +36,8 @@ export interface VercelResult {
   functionModules: number;
   /** Every unmatched path goes to the function (dynamic, ISR or on-demand pages, slots). */
   catchAll: boolean;
-  /** Built paths that middleware doesn't answer with a plain 200, kept off the CDN. */
+  /** Built paths kept off the CDN: middleware doesn't answer them with a plain 200, or they
+   *  regenerate (ISR). The function answers them. */
   gated: string[];
 }
 
@@ -89,7 +91,8 @@ export function needsServer(r: ManifestRoute): boolean {
   return r.kind === "page" && (r.render === "dynamic" || r.revalidate !== undefined || !!r.dynamicParams);
 }
 
-function keepHeaders(headers: Headers): HeaderMap {
+/** The headers a CDN copy should carry: what the handler answered, minus transport and body-specific ones. */
+export function keepHeaders(headers: Headers): HeaderMap {
   const out: HeaderMap = {};
   headers.forEach((value, name) => {
     if (!TRANSPORT.test(name) && !name.startsWith("x-optz-")) out[name] = value;
@@ -219,7 +222,15 @@ export async function buildVercel(opts: VercelOptions): Promise<VercelResult> {
   // stay off the CDN, where anyone could fetch them, and the function answers them instead.
   const gated: string[] = [];
   const assetHeaders = new Map<string, string[]>();
+  // ISR pages (and APIs with revalidate or tags) change after the build: a CDN copy would serve the
+  // build's version forever, so the function answers them from its own copy, which regenerates.
+  const changing = regenerable(manifest, config);
   for (const e of entries) {
+    if (changing(e.path)) {
+      gated.push(e.path);
+      copy(e.src, join(funcStatic, e.rel));
+      continue;
+    }
     const { status, headers } = await ask(e.path);
     if (status !== 200) {
       gated.push(e.path);

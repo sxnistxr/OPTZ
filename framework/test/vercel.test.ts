@@ -136,3 +136,31 @@ test("an app with per-request pages sends every unmatched path to the function",
     expect((await fetch(url + "/missing")).status).toBe(404);
   });
 }, 60_000);
+
+test("ISR pages stay off the CDN, so the function's copy can regenerate", async () => {
+  const root = app("isr", {
+    ...common,
+    "app/routes/news.tsx": `export const revalidate = 60;
+export const tags = ["news"];
+let n = 0;
+export const loader = () => ({ n: ++n });
+export default function News({ data }: { data: { n: number } }) { return <h1>news {data.n}</h1>; }
+`,
+  });
+  const config = resolveConfig({});
+  const manifest = await build({ root, config });
+  const r = await buildVercel({ root, config, manifest, outDir: "out/vercel" });
+  expect(r.gated).toContain("/news");
+  const out = join(root, "out/vercel");
+  expect(existsSync(join(out, "static/news.html"))).toBe(false);
+  expect(existsSync(join(out, "static/docs.html"))).toBe(true);
+  expect(existsSync(join(out, "functions/__optz.func/static/news/index.html"))).toBe(true);
+  const cfg = JSON.parse(readFileSync(join(out, "config.json"), "utf8")) as { routes: Route[] };
+  const toFunction = cfg.routes.find((route) => route.dest === "/__optz" && route.src && new RegExp(route.src).test("/news") && route.src !== "^/.*$");
+  expect(toFunction).toBeDefined();
+  await serve(join(out, "functions/__optz.func"), async (url) => {
+    const res = await fetch(url + "/news");
+    expect(res.status).toBe(200);
+    expect((await res.text()).replace(/<!-- -->/g, "")).toMatch(/news \d+/);
+  });
+}, 60_000);
