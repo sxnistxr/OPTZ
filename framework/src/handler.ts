@@ -32,6 +32,8 @@ export interface Platform {
   images?(req: Request, url: URL, files: Map<string, StaticEntry>): Promise<Response>;
   /** Renders an Open Graph image component to PNG. */
   og?(mod: unknown, props: Record<string, unknown>): Promise<Uint8Array>;
+  /** Compresses a streamed response, flushing after every chunk so streaming still works. */
+  compressStream?(body: ReadableStream<Uint8Array>, encoding: "br" | "gzip"): ReadableStream<Uint8Array>;
 }
 
 export interface AppOptions {
@@ -747,6 +749,20 @@ export async function createApp({ manifest, config, files, platform, middleware 
     return new Response(body, { status, headers: h });
   }
 
+  /** Streamed pages are compressed on the fly (br, else gzip) with a flush per chunk. A client
+   *  that accepts neither still gets the stream as is: streaming never answers 406. */
+  function compressStreamed(req: Request, res: Response): Response {
+    if (!F.dynamicCompression || !platform.compressStream || !res.body || req.method === "HEAD" || res.headers.has("content-encoding")) return res;
+    const encoding = selectEncoding(req.headers.get("accept-encoding"), true, true);
+    const vary = res.headers.get("vary");
+    if (!vary || !/(^|,)\s*accept-encoding\s*(,|$)/i.test(vary)) res.headers.set("Vary", vary ? `${vary}, Accept-Encoding` : "Accept-Encoding");
+    if (encoding !== "br" && encoding !== "gzip") return res;
+    const out = new Response(platform.compressStream(res.body, encoding), { status: res.status, statusText: res.statusText, headers: res.headers });
+    out.headers.set("Content-Encoding", encoding);
+    out.headers.delete("Content-Length");
+    return out;
+  }
+
   async function finish(out: Rendered, ctx: MiddlewareContext, extra?: Record<string, string>): Promise<Response> {
     if (out.kind === "redirect") return out.response;
     if (out.kind === "notFound") return notFound(ctx);
@@ -1398,6 +1414,7 @@ export async function createApp({ manifest, config, files, platform, middleware 
           res.headers.delete(NONCE);
           withNonce(res, nonce);
         }
+        res = compressStreamed(req, res);
       }
       if (hasHeaderRules) {
         for (let i = 0; i < headerRules.length; i++) {

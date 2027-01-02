@@ -3,7 +3,7 @@ import { readFileSnapshot } from "./file-io";
 // static files loaded from dist/static into memory and Bun's native hashing and compression.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { brotliCompressSync, constants as zc } from "node:zlib";
+import { brotliCompressSync, constants as zc, createBrotliCompress, createGzip } from "node:zlib";
 import { createApp, middlewareFrom, type Platform } from "./handler";
 import { outDirFor, parseManifest, type Manifest } from "./manifest";
 import { registerIslandLoader } from "./plugin";
@@ -54,7 +54,59 @@ export function bunPlatform(root: string, config: ResolvedConfig): Platform {
     brotli: (b) => brotliCompressSync(b, { params: { [zc.BROTLI_PARAM_QUALITY]: 5 } }),
     images: async (req, url, files) => (await import("./image")).handleImage(req, url, { root, config, files }),
     og: async (mod, props) => (await import("./og")).renderOg(root, mod as never, props),
+    compressStream,
   };
+}
+
+/** zlib behind a ReadableStream. Chunks that arrive together (React writes many small ones in
+ *  one go) are compressed as one block; the compressor is flushed only when the source has
+ *  nothing more ready, so Suspense fallbacks and streamed sections still reach the browser
+ *  as soon as React writes them, without paying a flush per tiny chunk (or per 64 KB). */
+export function compressStream(body: ReadableStream<Uint8Array>, encoding: "br" | "gzip"): ReadableStream<Uint8Array> {
+  const z = encoding === "br" ? createBrotliCompress({ params: { [zc.BROTLI_PARAM_QUALITY]: 4, [zc.BROTLI_PARAM_LGWIN]: 18 } }) : createGzip({ level: 6 });
+  const flush = encoding === "br" ? zc.BROTLI_OPERATION_FLUSH : zc.Z_SYNC_FLUSH;
+  const reader = body.getReader();
+  const IDLE = Symbol("idle");
+  const idle = () => new Promise<typeof IDLE>((resolve) => setImmediate(resolve, IDLE));
+  let pending: ReturnType<typeof reader.read> | undefined;
+  let done = false;
+  const fail = (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
+    if (!done) { done = true; controller.error(error); }
+    z.destroy();
+  };
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      z.on("data", (chunk: Buffer) => { if (!done) controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)); });
+      z.on("error", (error) => fail(controller, error));
+      z.on("end", () => { if (!done) { done = true; controller.close(); } });
+    },
+    async pull(controller) {
+      try {
+        let next = await (pending ?? reader.read());
+        pending = undefined;
+        // At most 64 KB per block, so a source that never pauses can't grow the buffer.
+        for (let written = 0; ; ) {
+          if (next.done) { z.end(); return; }
+          z.write(next.value);
+          written += next.value.byteLength;
+          pending = reader.read();
+          if (written >= 65536) break;
+          const ready = await Promise.race([pending, idle()]);
+          if (ready === IDLE) break;
+          pending = undefined;
+          next = ready;
+        }
+        await new Promise<void>((resolve) => z.flush(flush, () => resolve()));
+      } catch (error) {
+        fail(controller, error);
+      }
+    },
+    cancel(reason) {
+      done = true;
+      z.destroy();
+      return reader.cancel(reason);
+    },
+  });
 }
 
 export async function loadMiddleware(root: string, config: ResolvedConfig): Promise<Middleware[]> {
